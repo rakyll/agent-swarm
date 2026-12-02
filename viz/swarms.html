@@ -102,7 +102,7 @@ const COLOR = { waiting: "--waiting", queued: "--queued", starting: "--starting"
 const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 
 // ---- swarm shapes ---------------------------------------------------------
-const t = (id, dur, o = {}) => ({ id, dur, ...o });
+const t = (id, dur, o = {}) => ({ id, dur, after: [], ...o });
 const PATTERNS = [
   { key: "single", name: "Single task", blurb: "One agent, one sandbox. The smallest swarm.",
     cap: 4, live: 10, tasks: [t("research", 150)] },
@@ -246,8 +246,8 @@ function layout(tasks, workspace) {
 const $ = id => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
 const el = (tag, attrs = {}, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); parent?.appendChild(e); return e; };
-let cur = null, sim = null, T = 0, playing = true, last = 0, staticMode = false, prefix = "";
-let steps = [0], step = 0, acc = 0;            // playback position: steps[step] is the current time
+let cur = null, sim = null, T = 0, playing = true, staticMode = false, prefix = "";
+let steps = [0], step = 0, timer = null;      // playback position: steps[step] is the current time
 
 function drawDag(time) {
   const svg = $("dag"); svg.innerHTML = "";
@@ -388,8 +388,18 @@ function goto(i) {
   if (step === steps.length - 1 && playing) { playing = false; setPlay(); }
 }
 
+// While playing, jump to the next event every `pace` ms.
 function setPlay() {
   $("play").textContent = playing ? "❚❚ pause" : step === steps.length - 1 ? "↻ replay" : "▶ play";
+  clearTimeout(timer);
+  timer = playing && !staticMode ? setTimeout(tick, +$("pace").value) : null;
+}
+
+function tick() {
+  timer = null;
+  if (!playing || staticMode || !sim) return;
+  goto(step + 1);
+  if (playing) timer = setTimeout(tick, +$("pace").value);
 }
 
 function select(p) {
@@ -398,7 +408,7 @@ function select(p) {
   $("name").textContent = p.name; $("blurb").textContent = p.blurb;
   $("cap").value = p.cap; $("live").value = p.live;
   $("controls").style.display = ""; $("ganttCard").style.display = "";
-  T = 0; step = 0; acc = 0; playing = true; rerun(); setPlay();
+  T = 0; step = 0; playing = true; rerun();
   $("detail").textContent = "Click a task."; $("detail").classList.add("muted");
 }
 
@@ -408,12 +418,6 @@ function rerun() {
   sim = simulate(cur, cur.cap, cur.live); steps = stepTimes(sim);
   step = Math.max(0, steps.findLastIndex(s => s <= T)); T = steps[step];  // stay at about the same moment
   drawCalls(); render(); setPlay();
-}
-
-function loop(ts) {
-  const dt = ts - last; last = ts;
-  if (playing && !staticMode && sim && (acc += dt) >= +$("pace").value) { acc = 0; goto(step + 1); }  // jump to the next event
-  requestAnimationFrame(loop);
 }
 
 // ---- a real session -------------------------------------------------------
@@ -427,7 +431,7 @@ function loadSession(json) {
   cur = { key: "@session", name: st.id, blurb: `${st.status}${st.result ? " (" + st.result + ")" : ""} · ${st.turns} turns · goal: ${st.goal.slice(0, 120)}`,
           workspace: ws, tasks, cap: st.config?.max_live_tasks || 10,
           calls: names.map(n => `delegate(${JSON.stringify(short(n))}${d[n].after?.length ? `, after=[${d[n].after.map(a => JSON.stringify(short(a))).join(", ")}]` : ""}${d[n].spec?.workspace ? `, workspace=${JSON.stringify(d[n].spec.workspace)}` : ""})   # ${d[n].status}`).join("\n") || "(no delegated tasks)" };
-  sim = { tasks, end: 1 }; staticMode = true;
+  sim = { tasks, end: 1 }; staticMode = true; playing = false; setPlay();
   document.querySelectorAll("nav button").forEach(b => b.classList.remove("on"));
   $("name").textContent = cur.name; $("blurb").textContent = cur.blurb;
   $("controls").style.display = "none"; $("ganttCard").style.display = "none";
@@ -458,13 +462,13 @@ $("legend").innerHTML = [["--waiting", "waiting on inputs (not created yet)"], [
   .map(([c, l]) => `<span><i class="dot" style="background:var(${c})"></i> ${l}</span>`).join("");
 const togglePlay = () => {
   if (!playing && step === steps.length - 1) goto(0);      // replay from the start
-  playing = !playing; acc = 0; setPlay();
+  playing = !playing; setPlay();
 };
 const stepBy = d => { playing = false; goto(step + d); setPlay(); };
 $("play").onclick = togglePlay;
 $("prev").onclick = () => stepBy(-1); $("next").onclick = () => stepBy(1);
 $("scrub").oninput = e => { playing = false; goto(+e.target.value); setPlay(); };
-$("cap").oninput = rerun; $("live").oninput = rerun;
+$("cap").oninput = rerun; $("live").oninput = rerun; $("pace").onchange = setPlay;
 document.addEventListener("keydown", e => {
   if (staticMode || e.target.tagName === "SELECT") return;
   if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); stepBy(e.key === "ArrowRight" ? 1 : -1); }
@@ -472,7 +476,6 @@ document.addEventListener("keydown", e => {
 });
 const seed = location.hash.match(/seed=(\d+)/);
 seed ? selectSynthetic(+seed[1]) : select(PATTERNS[1]);
-requestAnimationFrame(ts => { last = ts; loop(ts); });
 </script>
 </body>
 </html>
