@@ -166,9 +166,32 @@ class Renderer:
 
     def on_delegated(self, e):
         via = f" in {e['workspace']}" if e.get("workspace") else ""
+        after = self.st.dim(f" after {', '.join(e['after'])}") if e.get("after") else ""
         what = f"command: {e['command']}" if e.get("command") else e["goal"]
-        self.write(f"    {self.st.cyan('⇢ delegated')} {self.st.bold(e['task'])}{via}")
+        self.write(f"    {self.st.cyan('⇢ delegated')} {self.st.bold(e['task'])}{via}{after}")
         self.block(what, "      ", self.st.dim, max_lines=None if self.v >= 2 else 3)
+
+    def on_task_started(self, e):
+        waited = f" after {_dur(e['queued_s'])} queued" if e.get("queued_s", 0) >= 5 else ""
+        self.write(f"    {self.st.green('▶ started')} {self.st.bold(e['task'])}{self.st.dim(waited)}")
+
+    def on_queued(self, e):
+        self.write(self.st.yellow(f"    ⏸ queued {e['task']}: {e['reason']}") +
+                   self.st.dim(f" (retrying, first in {e['retry_s']}s)"))
+
+    def on_released(self, e):
+        self.write(f"    {self.st.cyan('⇢ released')} {self.st.bold(e['task'])}"
+                   f"{self.st.dim(' with answers from ' + ', '.join(e['after']))}")
+
+    def on_skipped(self, e):
+        self.write(self.st.yellow(f"    ↷ skipped {e['task']}: {e['reason']}"))
+
+    def on_cancelled(self, e):
+        self.write(self.st.dim(f"    ✕ cancelled {e['task']}"))
+
+    def on_start_failed(self, e):
+        self.write(f"    {self.st.red('✗ failed to start')} {self.st.bold(e['task'])}")
+        self.block(e["error"], "      ", self.st.red, max_lines=None if self.v >= 2 else 4)
 
     def on_task_done(self, e):
         ok = e["status"] == "done:0"

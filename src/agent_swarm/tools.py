@@ -27,6 +27,33 @@ NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 LIVE_STATES = ("running", "resuming")
 SESSION_LABEL = "swarm.session"
 
+# Delegated task lifecycle (state.delegated[name]["status"]):
+#   waiting (on `after` tasks; not created yet) -> queued (created, not started) -> running -> done:<code>
+#   ending early as skipped (an upstream task failed), cancelled, or failed-to-start.
+PENDING = ("waiting", "queued", "running")
+BLOCKED = ("skipped", "cancelled", "failed-to-start")
+CAPACITY_ERRORS = ("ResourceExhausted", "no worker has room")
+RETRY_S = (15, 30, 60, 120)  # backoff between start attempts while the cluster is full
+MAX_INPUT_CHARS = 8_000      # of each upstream answer appended to a dependent task's brief
+
+
+def describe_task(delegated: dict, name: str, max_live: int) -> str:
+    """One-line status of a delegated task, for the task table and the system prompt."""
+    rec, now = delegated[name], time.time()
+    s = rec["status"]
+    if s == "waiting":
+        return f"waiting for {', '.join(n for n in rec.get('after', []) if delegated[n]['status'] != 'done:0')}"
+    if s == "queued" and rec.get("next_try"):
+        mins = round((now - rec.get("queued_at", now)) / 60)
+        return (f"queued: {rec.get('reason', 'retrying')} for {mins}m, {rec.get('attempts', 0)} start attempts, "
+                f"next in {max(0, round(rec['next_try'] - now))}s")
+    if s == "queued":
+        running = sum(1 for r in delegated.values() if r["status"] == "running")
+        return f"queued: live-task limit ({running}/{max_live})" if running >= max_live else "queued"
+    if s in BLOCKED and rec.get("reason"):
+        return f"{s}: {rec['reason'].strip().splitlines()[0][:200]}"
+    return s + (f" -> {rec['output']}" if rec.get("output") else "")
+
 
 class _Null:
     def __enter__(self):
@@ -75,16 +102,20 @@ def _i(desc):
 
 DECLARATIONS = [
     {"name": "delegate",
-     "description": ("Hand a unit of work to an agent running in its own AX Task, and start it. This is how work "
-                     "gets done: the agent (Gemini, with a shell and the workspace) reads `goal` and works on it "
-                     "autonomously, then writes its answer to $AX_OUTPUT_FILE. Creates and resumes the Task in one "
-                     "call (network via the session's agent Gateway, created on first use). Write the goal as a "
-                     "complete, self-contained brief: context, exact deliverable, where to put files, and what to "
-                     "write as the final answer. Call it several times in one turn to fan out. Collect results "
-                     "with wait / task_results."),
+     "description": ("Hand a unit of work to an agent running in its own AX Task. This is how work gets done: the "
+                     "agent (with a shell and the workspace) reads `goal`, works on it autonomously, and writes a "
+                     "final answer. Write the goal as a complete, self-contained brief: context, exact deliverable, "
+                     "and what the final answer must contain. Scheduling is automatic: the task starts as soon as "
+                     "a slot and cluster capacity are free (queued until then, retried for you), so never create "
+                     "a replacement for a queued task. With `after`, the task waits for those tasks, starts once "
+                     "they all succeed, and gets their answers appended to its brief (it is skipped if one "
+                     "fails). Plan a whole pipeline in one turn: several delegate calls, chained with `after`. "
+                     "Collect results with wait / task_results."),
      "parameters": {"type": "object", "properties": {
          "name": _s("Short task name, e.g. 'survey-auth'; the session prefix is added if missing."),
          "goal": _s("The brief for the agent."),
+         "after": {"type": "array", "items": {"type": "string"},
+                   "description": "Optional: names of earlier delegated tasks whose answers this one needs."},
          "workspace": _s("Optional Workspace (from create_workspace) to start from: its repo/files are under "
                          "/workspace and the task starts from its warm snapshot."),
          "command": _s("Optional: run this shell command instead of an agent (e.g. a test suite or script); "
@@ -116,15 +147,17 @@ DECLARATIONS = [
          "cpu": _s("Optional CPU limit."), "memory": _s("Optional memory limit.")},
          "required": ["name"]}},
     {"name": "resume_task",
-     "description": ("Start a delegated task that was created but not started (live-task limit), or resume a "
-                     "suspended one. Blocks until it is running."),
+     "description": ("Resume a task you suspended, or retry a queued task's start right away. Queued tasks start "
+                     "by themselves; you rarely need this."),
      "parameters": {"type": "object", "properties": {"name": _s("Task name.")}, "required": ["name"]}},
     {"name": "suspend_task",
-     "description": "Checkpoint and pause a running task, e.g. to free a slot or stop work you no longer need.",
+     "description": ("Pause a running task (checkpointed; resume_task continues it), or cancel a queued or waiting "
+                     "task you no longer need (tasks waiting on it are skipped)."),
      "parameters": {"type": "object", "properties": {"name": _s("Task name.")}, "required": ["name"]}},
     {"name": "wait",
-     "description": (f"Sleep until a delegated task finishes (returns early with its answer) or the time is up "
-                     f"(max {MAX_WAIT_S}s). The way to collect results."),
+     "description": (f"Sleep until a delegated task finishes (returns early with its answer), one is skipped or "
+                     f"fails to start, or the time is up (max {MAX_WAIT_S}s). Queued and waiting tasks are "
+                     f"started meanwhile. The way to collect results."),
      "parameters": {"type": "object", "properties": {"seconds": _i("Seconds to wait."), "reason": _s("What you are waiting for.")},
                     "required": ["seconds", "reason"]}},
     {"name": "update_notes",
@@ -223,15 +256,6 @@ class Toolbox:
                 self.s.event("task_state", task=k[1], atespace=k[0], old=old, new=new)
         self._last_states = {k: v for k, v in states.items()}
 
-    def _task_table(self) -> str:
-        if not self.s.owned("task"):
-            return "(no tasks)"
-        states = self._task_states()
-        out = []
-        for r in self.s.owned("task"):
-            out.append(f"- {r['atespace']}/{r['name']}: {states.get((r['atespace'], r['name']), 'unknown/not listed')}")
-        return "\n".join(out)
-
     # ---- mutate ----------------------------------------------------------
     def _apply(self, manifest_yaml: str, purpose: str):
         docs, text = self._prepare_manifest(manifest_yaml)
@@ -277,23 +301,33 @@ class Toolbox:
 
     def t_resume_task(self, name, atespace=None, timeout_s=600):
         name = self._task_name(name, atespace)
+        d = self.s.state.delegated
+        rec = d.get(name)
+        if rec and rec["status"] == "waiting":
+            return {"error": f"task {name} is {describe_task(d, name, self.cfg.max_live_tasks)}; "
+                             "it starts by itself once they succeed"}
+        if rec and rec["status"] == "queued":
+            rec.pop("next_try", None)  # retry the start now
+            self._pump()
+            return f"task {name}: {describe_task(d, name, self.cfg.max_live_tasks)}"
         a = self._guard("task", name, atespace)
         if err := self._at_capacity(a, name):
             return {"error": err}
         res = self.ax.resume(name, a, timeout=min(int(timeout_s), 1800))
         self._task_states()  # surface the transition
-        rec = self.s.state.delegated.get(name)
-        if res.ok and rec and rec["status"] in ("created", "failed-to-start"):
+        if res.ok and rec and rec["status"] in ("created", "suspended", "failed-to-start"):
             rec["status"] = "running"
+            rec.pop("reason", None)
             self.s.save()
-            self.s.event("delegated", task=name, goal=rec["goal"])
+            self.s.event("task_started", task=name, attempts=rec.get("attempts", 0))
         return res.render()
 
     def _task_name(self, name: str, atespace=None) -> str:
         """Accept a task name with or without the session prefix."""
-        a = atespace or self.cfg.atespace
-        return name if self.s.owns("task", name, a) or not self.s.owns("task", self._named(name), a) \
-            else self._named(name)
+        a, d = atespace or self.cfg.atespace, self.s.state.delegated
+        if name in d or self.s.owns("task", name, a):
+            return name
+        return self._named(name) if self._named(name) in d or self.s.owns("task", self._named(name), a) else name
 
     def _at_capacity(self, atespace: str, name: str) -> str | None:
         live = [k for k, v in self._task_states().items() if v.lower().removeprefix("task_state_") in LIVE_STATES]
@@ -336,33 +370,123 @@ class Toolbox:
         path, res = self._apply(_dump(m), f"workspace {name}")
         return f"workspace {name}: {'created' if res.ok else 'FAILED'}\n" + res.render()
 
-    def t_delegate(self, name, goal, workspace=None, command=None, image=None, cpu=None, memory=None,
+    def t_delegate(self, name, goal, after=None, workspace=None, command=None, image=None, cpu=None, memory=None,
                    config_json=None):
-        name, a = self._named(name), self.cfg.atespace
+        name, a, d = self._named(name), self.cfg.atespace, self.s.state.delegated
+        if name in d:
+            return {"error": f"task {name} already exists ({d[name]['status']}); tasks are immutable, use a new name"}
+        deps = []
+        for dep in after or []:
+            n = dep if dep in d else self._named(dep)
+            if n not in d:
+                return {"error": f"after: {dep!r} is not a delegated task; delegate it first"}
+            deps.append(n)
         if workspace and not self.s.owns("workspace", workspace, a) and self.s.owns("workspace", self._named(workspace), a):
             workspace = self._named(workspace)
         config = json.loads(config_json) if config_json else None
+        d[name] = {"atespace": a, "goal": goal, "status": "waiting" if deps else "queued", "output": None,
+                   "after": deps, "created": time.time(), "attempts": 0,
+                   "spec": {"workspace": workspace, "command": command, "image": image, "cpu": cpu,
+                            "memory": memory, "config": config}}
+        if not deps and (err := self._create(name)):
+            del d[name]
+            return {"error": err}
+        self.s.save()
+        self.s.event("delegated", task=name, goal=goal, workspace=workspace, command=command, after=deps)
+        self._pump()
+        return f"task {name}: {describe_task(d, name, self.cfg.max_live_tasks)}. Collect it with wait / task_results."
+
+    # ---- scheduling ------------------------------------------------------
+    def _create(self, name: str) -> str | None:
+        """Apply a delegated task's manifest (it starts Suspended). Returns an error, or None."""
+        rec = self.s.state.delegated[name]
+        sp = rec.get("spec") or {}
+        ws, image, cpu, memory = sp.get("workspace"), sp.get("image"), sp.get("cpu"), sp.get("memory")
         # Bound to a Workspace without overrides, the task inherits its profile and starts warm.
-        prof = None if workspace and not (image or cpu or memory) else self._profile(image, cpu, memory)
-        m = agents.task_manifest(name, a, goal, prof=prof, workspace=workspace, gateway=self._agent_gateway(),
-                                 command=command, config=config)
+        prof = None if ws and not (image or cpu or memory) else self._profile(image, cpu, memory)
+        goal = rec["goal"] + self._inputs(rec.get("after") or [])
+        m = agents.task_manifest(name, rec["atespace"], goal, prof=prof, workspace=ws, gateway=self._agent_gateway(),
+                                 command=sp.get("command"), config=sp.get("config"))
         path, res = self._apply(_dump(m), f"task {name}")
         if not res.ok:
-            return {"error": f"apply failed for task {name}:\n{res.render()}"}
-        self.s.state.delegated[name] = {"atespace": a, "goal": goal, "status": "created", "output": None}
-        self.s.save()
-        if err := self._at_capacity(a, name):
-            return f"task {name} created but NOT started: {err}\nStart it later with resume_task."
-        res = self.ax.resume(name, a, timeout=600)
-        self._task_states()
-        if not res.ok:
-            self.s.state.delegated[name]["status"] = "failed-to-start"
+            return f"apply failed for task {name}:\n{res.render()}"
+        rec["manifest"], rec["queued_at"] = str(path), time.time()
+        return None
+
+    def _inputs(self, deps: list[str]) -> str:
+        """Upstream answers, appended to a dependent task's brief."""
+        if not deps:
+            return ""
+        parts = ["\n\n## Inputs from earlier tasks\nThese tasks ran before yours; their final answers follow."]
+        for n in deps:
+            p = self.s.state.delegated[n].get("output")
+            text = Path(p).read_text().strip() if p and Path(p).exists() else ""
+            if len(text) > MAX_INPUT_CHARS:
+                text = text[:MAX_INPUT_CHARS] + f"\n…[{len(text) - MAX_INPUT_CHARS} more chars clipped]"
+            parts.append(f"### {n}\n{text or '(empty answer)'}")
+        return "\n\n".join(parts)
+
+    def _pump(self) -> list[str]:
+        """Advance the schedule: release waiting tasks whose inputs are done, start queued ones while
+        slots and cluster capacity allow. Returns notes on tasks that ended without running."""
+        d, notable, touched = self.s.state.delegated, [], False
+        changed = True
+        while changed:  # releases and skips cascade along chains
+            changed = False
+            for name, rec in d.items():
+                if rec["status"] != "waiting":
+                    continue
+                deps = rec.get("after") or []
+                bad = [n for n in deps if d[n]["status"] in BLOCKED + ("suspended",) or
+                       (d[n]["status"].startswith("done:") and d[n]["status"] != "done:0")]
+                if bad:
+                    rec["status"], rec["reason"] = "skipped", f"upstream {', '.join(bad)} did not succeed"
+                    self.s.event("skipped", task=name, reason=rec["reason"])
+                elif all(d[n]["status"] == "done:0" for n in deps):
+                    if err := self._create(name):
+                        rec["status"], rec["reason"] = "failed-to-start", err
+                        self.s.event("start_failed", task=name, error=err)
+                    else:
+                        rec["status"] = "queued"
+                        self.s.event("released", task=name, after=deps)
+                else:
+                    continue
+                if rec["status"] in BLOCKED:
+                    notable.append(f"## {name}: {describe_task(d, name, self.cfg.max_live_tasks)}")
+                changed = touched = True
+
+        now = time.time()
+        running = sum(1 for r in d.values() if r["status"] == "running")
+        for name, rec in d.items():  # oldest first
+            if rec["status"] != "queued" or rec.get("next_try", 0) > now:
+                continue
+            if running >= self.cfg.max_live_tasks:
+                break
+            res = self.ax.resume(name, rec["atespace"], timeout=600)
+            rec["attempts"] = rec.get("attempts", 0) + 1
+            touched = True
+            if res.ok:
+                rec["status"], rec["started"] = "running", time.time()
+                rec.pop("next_try", None)
+                rec.pop("reason", None)
+                running += 1
+                self.s.event("task_started", task=name, attempts=rec["attempts"],
+                             queued_s=round(rec["started"] - rec.get("queued_at", rec["started"])))
+            elif any(m in res.out for m in CAPACITY_ERRORS):
+                delay = RETRY_S[min(rec["attempts"], len(RETRY_S)) - 1]
+                rec["next_try"], rec["reason"] = time.time() + delay, "cluster full"
+                if rec["attempts"] == 1:
+                    self.s.event("queued", task=name, reason="cluster full", retry_s=delay)
+                break  # no room for this one, so none for the rest either
+            else:
+                rec["status"], rec["reason"] = "failed-to-start", _tail(res.render(), 1500)
+                self.s.event("start_failed", task=name, error=rec["reason"])
+                notable.append(f"## {name}: failed to start\n{rec['reason']}")
+        if touched:
             self.s.save()
-            return {"error": f"task {name} created but failed to start:\n{res.render()}"}
-        self.s.state.delegated[name]["status"] = "running"
-        self.s.save()
-        self.s.event("delegated", task=name, goal=goal, workspace=workspace, command=command)
-        return f"task {name} is running (manifest {path}). Collect it with wait / task_results."
+            if self.s.owned("task"):
+                self._task_states()  # surface the transitions
+        return notable
 
     def t_task_results(self, names=None, tail_chars=4000):
         d = self.s.state.delegated
@@ -370,9 +494,12 @@ class Toolbox:
             names = [n if n in d else self._named(n) for n in names]
         else:
             names = self._running_delegated()
-        if not names:
-            return "no delegated tasks pending. Collected so far:\n" + self._delegated_table()
-        return "\n\n".join(self._collect(n, int(tail_chars)) for n in names)
+        reports = [self._collect(n, int(tail_chars)) if d.get(n, {}).get("status") not in ("waiting", "queued")
+                   else f"## {n}: {describe_task(d, n, self.cfg.max_live_tasks)}" for n in names]
+        reports += self._pump()
+        if not reports:
+            return "no delegated task is running. All tasks:\n" + self._delegated_table()
+        return "\n\n".join(reports) + "\n\nAll tasks:\n" + self._delegated_table()
 
     def _collect(self, name: str, tail: int) -> str:
         """Check one delegated task; record, save and free it once done. Returns a report block."""
@@ -403,41 +530,49 @@ class Toolbox:
         return [n for n, v in self.s.state.delegated.items() if v["status"] == "running"]
 
     def _delegated_table(self) -> str:
-        return "\n".join(f"- {n}: {v['status']}" + (f" -> {v['output']}" if v.get("output") else "")
-                         for n, v in self.s.state.delegated.items()) or "(none)"
+        d = self.s.state.delegated
+        return "\n".join(f"- {n}: {describe_task(d, n, self.cfg.max_live_tasks)}" for n in d) or "(none)"
 
     def t_suspend_task(self, name, atespace=None):
         name = self._task_name(name, atespace)
+        rec = self.s.state.delegated.get(name)
+        if rec and rec["status"] in ("waiting", "queued"):
+            rec["status"], rec["reason"] = "cancelled", "cancelled before it started"
+            rec.pop("next_try", None)
+            self.s.save()
+            self.s.event("cancelled", task=name)
+            skipped = self._pump()  # tasks waiting on it are skipped
+            return f"task {name} cancelled (it had not started)" + "".join(f"\n{s}" for s in skipped)
         res = self.ax.suspend(name, self._guard("task", name, atespace))
+        if res.ok and rec and rec["status"] == "running":
+            rec["status"] = "suspended"
+            self.s.save()
         self._task_states()
-        return res.render()
+        notes = self._pump()  # a slot may have freed up; tasks waiting on it are skipped
+        return res.render() + "".join(f"\n{s}" for s in notes)
 
     # ---- control ---------------------------------------------------------
     def t_wait(self, seconds, reason):
         seconds = max(1, min(int(seconds), MAX_WAIT_S))
+        d = self.s.state.delegated
+        events = self._pump()
+        if not events and not any(r["status"] in PENDING for r in d.values()):
+            return "nothing to wait for: no delegated task is running, queued or waiting.\n\nAll tasks:\n" + \
+                self._delegated_table()
         start = time.time()
-        before = self._task_states() if self.s.owned("task") else {}
-        changed, finished = False, []
         ctx = self.spinner(f"waiting: {reason}", total=seconds) if self.spinner else _Null()
         with ctx:
-            while (left := seconds - (time.time() - start)) > 0:
+            while not events and (left := seconds - (time.time() - start)) > 0:
                 time.sleep(min(WAIT_POLL_S, left))
-                # Delegated agents finish while their task stays Running, so look at their status files too.
-                finished = [self._collect(n, 2000) for n in self._running_delegated()]
-                finished = [r for r in finished if not r.endswith(": running")]
-                if finished:
-                    break
-                if before and time.time() - start < seconds and self._task_states() != before:
-                    changed = True
-                    break
+                # Delegated agents finish while their task stays Running, so look at their status files.
+                events = [r for r in (self._collect(n, 2000) for n in self._running_delegated())
+                          if not r.endswith(": running")]
+                events += self._pump()  # start what the finished tasks unblocked or freed room for
         waited = round(time.time() - start)
-        head = f"waited {waited}s" + (" (returned early: a task changed state)" if changed else "") + \
-               (" (returned early: delegated work finished)" if finished else "")
-        out = f"{head}.\n" + self._task_table()
-        if self.s.state.delegated:
-            out += "\n\nDelegated:\n" + self._delegated_table()
-        if finished:
-            out += "\n\n" + "\n\n".join(finished)
+        out = f"waited {waited}s" + (" (returned early)" if events else "") + ".\n\nAll tasks:\n" + \
+            self._delegated_table()
+        if events:
+            out += "\n\n" + "\n\n".join(events)
         return out
 
     def t_update_notes(self, content):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .session import Session
 from .skills import SkillStore
+from .tools import describe_task
 
 ROLE = """\
 You are the job orchestrator for AX, a Kubernetes-shaped control plane that runs sandboxed agent
@@ -21,13 +22,20 @@ itself a task to delegate ("investigate X and report ...").
    Tasks get the smallest sandbox by default (python:3.12-slim, 250m CPU, 256Mi): pass more
    memory/cpu (e.g. memory='2Gi', cpu='1') for builds, test suites or heavy installs, and
    if a task died for lack of memory, retry it with more.
-2. Fan out. Independent pieces go to parallel tasks (several delegate calls in one turn). If
-   several tasks need the same repo or tooling, create_workspace once and pass it to each.
+2. Plan the whole pipeline up front. Independent pieces go to parallel tasks (several delegate
+   calls in one turn). Work that needs earlier results goes in the same turn with
+   after=[...]: it starts by itself once those tasks succeed, with their answers appended to
+   its brief, so you don't spend turns waiting to hand results along. If several tasks need
+   the same repo or tooling, create_workspace once and pass it to each.
+   Scheduling is automatic: tasks beyond the live-task limit or the cluster's capacity are
+   queued and started as room frees up. A queued task is not a failure: never re-delegate it
+   with smaller resources or a new name; just wait.
 3. Write each goal as a self-contained brief: background, the exact deliverable, constraints,
    and what the final answer must contain. Agents do not see your goal, notes or other tasks.
-4. Collect with wait (it returns as soon as a task finishes, with its answer); use a long
-   timeout, e.g. 600s. Finished tasks are suspended for you. Tasks are immutable: new work or a
-   retry is a new delegate call with a new name.
+4. Collect with wait (it returns as soon as a task finishes, with its answer, or a task is
+   skipped or fails to start); use a long timeout, e.g. 600s. Finished tasks are suspended for
+   you. Tasks are immutable: new work or a retry is a new delegate call with a new name. A task
+   skipped because its input failed needs a new delegate once you have fixed the input.
 5. Judge every result. If it is wrong or incomplete, delegate a follow-up that says what was
    missing. If a unit fails twice the same way, stop retrying it: report it as a gap (or
    ask_user if it needs something only the user can give, such as a secret or repo URL).
@@ -55,8 +63,8 @@ Do not create skills for trivia.
 def build_system_prompt(session: Session, skills: SkillStore) -> str:
     st, cfg = session.state, session.state.config
     res = "\n".join(f"- {r['kind']} {r['atespace']}/{r['name']}" for r in st.resources) or "(none)"
-    delegated = "\n".join(f"- {n}: {v['status']}" + (f" (answer: {v['output']})" if v.get("output") else "")
-                          for n, v in st.delegated.items()) or "(none yet)"
+    delegated = "\n".join(f"- {n}: {describe_task(st.delegated, n, cfg.max_live_tasks)}"
+                          for n in st.delegated) or "(none yet)"
     mode = "DRY RUN: mutating ax commands are NOT executed; they return a placeholder.\n" if cfg.dry_run else ""
     return f"""{ROLE}
 ## Session

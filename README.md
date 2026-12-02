@@ -78,6 +78,15 @@ Use `-v` for full output or `-q` for decisions only. Run `./swarm new -h` for ev
   - With `command=…`, the task runs a shell command instead of an agent.
   - When a task finishes, its answer is saved to `outputs/tasks/<task>.md` and the task is
     suspended.
+- **Scheduling:** the harness schedules tasks, not the model.
+  - `delegate` queues a task. It starts when there is a free slot under `--max-live-tasks`
+    and the cluster has room. If the cluster is full (`ResourceExhausted`), the task stays
+    queued and the start is retried with backoff (15s up to 2m). Neither of these costs a
+    model turn.
+  - `delegate(..., after=[...])` makes a task wait for other tasks. It is created once they
+    all succeed, with their answers appended to its brief. If one of them fails, it is skipped.
+    This way a whole pipeline can be planned in one turn.
+  - `suspend_task` on a task that hasn't started cancels it, and skips the tasks waiting on it.
 - **Credentials:** tasks never see the Gemini key. A per-session Gateway adds it to requests to
   the Gemini API, and allows GitHub and PyPI.
 - **Models:** `claude-*` models use the Anthropic API and everything else uses Gemini. Models
@@ -126,8 +135,9 @@ Everything for a session is in `./sessions/<id>/`:
 ```bash
 PYTHONPATH=src python3 scripts/test_llm.py        # Gemini/Claude translation
 PYTHONPATH=src python3 scripts/test_verifier.py   # verifier and finish gate
+PYTHONPATH=src python3 scripts/test_scheduler.py  # queue, capacity retries, dependencies
 
-# A full run against a fake ax CLI:
+# A full run against a fake ax CLI (FAKE_AX_CAPACITY=N simulates a cluster with room for N tasks):
 AX_BIN=$PWD/scripts/fake_ax.py FAKE_AX_RUN_SECS=20 ./swarm new --non-interactive "..."
 ```
 

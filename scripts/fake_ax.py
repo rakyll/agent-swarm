@@ -9,6 +9,7 @@ Suspended -> Running on resume, and their command "finishes" FAKE_AX_RUN_SECS
 after resume: it then writes /workspace/RESULT, readable through `ssh`, and
 the delegated-task status file and answer (see agent_swarm/agents.py).
   FAKE_AX_FAIL=fix ...      # delegated tasks named *fix* exit 1
+  FAKE_AX_CAPACITY=2 ...    # resume fails with ResourceExhausted while 2 tasks are Running
 """
 
 import json
@@ -23,6 +24,7 @@ STATE = os.environ.get("FAKE_AX_STATE", os.path.join(tempfile.gettempdir(), "fak
 RUN_SECS = float(os.environ.get("FAKE_AX_RUN_SECS", "20"))
 CRASH = os.environ.get("FAKE_AX_CRASH", "")  # tasks whose name contains this OOM unless memory >= 2Gi
 FAIL = os.environ.get("FAKE_AX_FAIL", "")  # delegated tasks whose name contains this exit 1
+CAPACITY = int(os.environ.get("FAKE_AX_CAPACITY", "0"))  # max Running tasks; 0 = unlimited
 FAIL_MSG = os.environ.get("FAKE_AX_FAIL_MSG", "could not find the file the goal refers to")
 
 
@@ -111,6 +113,12 @@ def main(argv):
                 v["error"] = f"OOMKilled: agent exceeded memory limit {mem} (peak ~1.6Gi)"
                 save(db)
                 print(f"Error: task {name} crashed while resuming: {v['error']}", file=sys.stderr)
+                return 1
+            running = sum(1 for o in db.values() if o["state"] == "RUNNING")
+            if CAPACITY and v["state"] != "RUNNING" and running >= CAPACITY:
+                print("Error: resuming task: rpc error: code = Internal desc = resuming task on substrate: resuming "
+                      "actor: rpc error: code = ResourceExhausted desc = no worker has room for the actor",
+                      file=sys.stderr)
                 return 1
             v["state"], v["resumed"] = "RUNNING", time.time()
             print(f"task {name} resumed; Ready")

@@ -13,6 +13,7 @@ from .llm import DEFAULT_MODELS
 from .orchestrator import Orchestrator
 from .session import Config, Session
 from .skills import SkillStore, promote
+from .tools import describe_task
 from .ui import Renderer
 
 
@@ -126,8 +127,8 @@ def cmd_status(a):
         print(f"question:  {st.pending_question}")
     if st.delegated:
         print("delegated:")
-        for n, v in st.delegated.items():
-            print(f"  {n:28} {v['status']:16} {v.get('output') or ''}")
+        for n in st.delegated:
+            print(f"  {n:28} {describe_task(st.delegated, n, st.config.max_live_tasks)}")
     print("resources:")
     for r in st.resources:
         print(f"  {r['kind']:10} {r['atespace']}/{r['name']}")
