@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>agent-swarm: swarm shapes on AX</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #fafaf9; --panel: #fff; --ink: #1c1917; --dim: #78716c; --line: #e7e5e4;
+    --waiting: #d6d3d1; --queued: #f59e0b; --starting: #93c5fd; --running: #2563eb;
+    --ok: #16a34a; --fail: #dc2626; --skipped: #a8a29e; --ws: #7c3aed; --follow: #ea580c;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, sans-serif; color: var(--ink); background: var(--bg); }
+  header { padding: 20px 28px 8px; }
+  h1 { margin: 0; font-size: 20px; }
+  header p { margin: 4px 0 0; color: var(--dim); max-width: 900px; }
+  main { display: grid; grid-template-columns: 260px 1fr; gap: 20px; padding: 12px 28px 28px; }
+  nav { display: flex; flex-direction: column; gap: 6px; }
+  nav button { text-align: left; border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 8px 10px; cursor: pointer; font: inherit; }
+  nav button b { display: block; font-size: 13px; }
+  nav button span { color: var(--dim); font-size: 12px; }
+  nav button.on { border-color: var(--running); box-shadow: 0 0 0 1px var(--running); }
+  nav label.load { margin-top: 10px; border: 1px dashed var(--dim); border-radius: 8px; padding: 10px; color: var(--dim); font-size: 12px; cursor: pointer; text-align: center; }
+  nav label.load input { display: none; }
+  section.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+  .title { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .title h2 { margin: 0; font-size: 17px; }
+  .title p { margin: 0; color: var(--dim); }
+  .controls { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; margin-top: 10px; font-size: 13px; }
+  .controls input[type=range] { vertical-align: middle; }
+  .controls button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); background: #f5f5f4; cursor: pointer; }
+  .stats { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 10px; font-size: 13px; }
+  .stats span { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+  svg { display: block; width: 100%; }
+  .node rect { stroke-width: 1.5; }
+  .node text { font-size: 12px; pointer-events: none; }
+  .node .sub { font-size: 10px; fill: var(--dim); }
+  .node { cursor: pointer; }
+  .running rect { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { stroke-width: 4; } }
+  pre { margin: 0; background: #f5f5f4; border-radius: 8px; padding: 10px 12px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-x: auto; white-space: pre; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--dim); margin-top: 8px; }
+  #detail { font-size: 13px; white-space: pre-wrap; color: var(--ink); max-height: 220px; overflow: auto; }
+  .muted { color: var(--dim); }
+  h3 { margin: 0 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Swarm shapes on AX</h1>
+  <p>Each swarm is a set of AX Tasks the orchestrator delegates, wired with <code>after=[…]</code> and optionally bound to a
+    shared Workspace. The harness schedules them, not the model: tasks queue under the live-task limit and the cluster's
+    room, retry with backoff (15s, 30s, 60s, 2m) when the cluster is full, start when their inputs succeed, and are
+    skipped when an input fails. The simulations below use those rules.</p>
+</header>
+<main>
+  <nav id="nav"></nav>
+  <div>
+    <section class="card">
+      <div class="title"><h2 id="name"></h2><p id="blurb"></p></div>
+      <div class="controls" id="controls">
+        <button id="play">❚❚ pause</button>
+        <label>time <input type="range" id="scrub" min="0" max="1000" value="0" style="width:260px"> <span id="clock"></span></label>
+        <label>cluster room <input type="range" id="cap" min="1" max="12"> <b id="capv"></b></label>
+        <label>live-task limit <input type="range" id="live" min="1" max="12"> <b id="livev"></b></label>
+      </div>
+      <div class="stats" id="stats"></div>
+      <svg id="dag"></svg>
+      <div class="legend" id="legend"></div>
+    </section>
+    <section class="card" id="ganttCard">
+      <h3>Timeline</h3>
+      <svg id="gantt"></svg>
+    </section>
+    <div class="grid2">
+      <section class="card"><h3>What the orchestrator calls</h3><pre id="calls"></pre></section>
+      <section class="card"><h3>Task</h3><div id="detail" class="muted">Click a task.</div></section>
+    </div>
+  </div>
+</main>
+<script>
+const RETRY = [15, 30, 60, 120];          // scheduler.RETRY_S
+const COLD_S = 8, WARM_S = 2;            // start latency: fresh sandbox vs bound to a ready Workspace
+const PENDING = ["waiting", "queued", "starting", "running"];
+const FAILED = ["done:1", "skipped", "cancelled", "failed-to-start"];
+const COLOR = { waiting: "--waiting", queued: "--queued", starting: "--starting", running: "--running",
+                "done:0": "--ok", "done:1": "--fail", skipped: "--skipped", cancelled: "--skipped",
+                "failed-to-start": "--fail", suspended: "--skipped" };
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+// ---- swarm shapes ---------------------------------------------------------
+const t = (id, dur, o = {}) => ({ id, dur, ...o });
+const PATTERNS = [
+  { key: "single", name: "Single task", blurb: "One agent, one sandbox. The smallest swarm.",
+    cap: 4, live: 10, tasks: [t("research", 150)] },
+  { key: "fanout", name: "Fan-out", blurb: "Independent pieces delegated in one turn and started together.",
+    cap: 8, live: 10, tasks: ["click", "typer", "argparse", "fire", "docopt", "cyclopts"].map((n, i) => t(`eval-${n}`, 90 + i * 35)) },
+  { key: "pipeline", name: "Pipeline", blurb: "Each stage starts when the previous one succeeds, with its answer appended to the brief.",
+    cap: 4, live: 10, tasks: [t("fetch", 60), t("clean", 80, { after: ["fetch"] }), t("analyze", 120, { after: ["clean"] }),
+                              t("report", 50, { after: ["analyze"] })] },
+  { key: "mapreduce", name: "Map-reduce", blurb: "Shards run in parallel; the reducer waits for all of them and gets every answer.",
+    cap: 8, live: 10, tasks: [...[1, 2, 3, 4, 5, 6].map(i => t(`shard-${i}`, 70 + ((i * 47) % 90))),
+                              t("merge", 70, { after: [1, 2, 3, 4, 5, 6].map(i => `shard-${i}`) }), t("report", 40, { after: ["merge"] })] },
+  { key: "dag", name: "DAG", blurb: "Mixed dependencies: a diamond plus an independent branch, planned in one turn.",
+    cap: 6, live: 10, tasks: [t("setup", 50), t("lint", 40, { after: ["setup"] }), t("unit-tests", 130, { after: ["setup"] }),
+                              t("bench", 160, { after: ["setup"] }), t("summary", 40, { after: ["lint", "unit-tests", "bench"] }),
+                              t("docs", 110)] },
+  { key: "workspace", name: "Shared workspace", blurb: "create_workspace once (repo cloned, deps installed); tasks bound to it start warm.",
+    cap: 6, live: 10, workspace: "repo-ws", tasks: ["auth", "billing", "search", "api", "ui"].map((n, i) => t(`review-${n}`, 80 + i * 25, { ws: true })) },
+  { key: "cascade", name: "Failure cascade", blurb: "An input fails: everything downstream is skipped, without a model turn; the sibling branch finishes.",
+    cap: 6, live: 10, tasks: [t("fetch-data", 70, { fail: true }), t("parse", 60, { after: ["fetch-data"] }), t("chart", 60, { after: ["parse"] }),
+                              t("fetch-docs", 90), t("summarize", 60, { after: ["fetch-docs"] })] },
+  { key: "followup", name: "Follow-up", blurb: "Tasks are immutable: when one fails, the orchestrator judges it and delegates a fixed one next turn.",
+    cap: 6, live: 10, tasks: [t("build", 60, { fail: true, note: "OOMKilled at 256Mi" }),
+                              t("build-2gi", 110, { followUp: { of: "build", delay: 25 }, note: "memory='2Gi'" }),
+                              t("test", 90, { followUp: { of: "build", delay: 25 }, after: ["build-2gi"] })] },
+  { key: "capacity", name: "Capacity-bound", blurb: "Ten tasks on a cluster with room for three: the rest wait in the queue, retrying with backoff.",
+    cap: 3, live: 10, tasks: [...Array(10)].map((_, i) => t(`job-${String(i + 1).padStart(2, "0")}`, 60 + ((i * 37) % 80))) },
+];
+
+// ---- the scheduler's rules, in seconds -----------------------------------
+function simulate(p, cap, live) {
+  const T = p.tasks.map((x, i) => ({ ...x, i, after: x.after || [], hist: [], status: null, attempts: 0, nextTry: 0 }));
+  const by = Object.fromEntries(T.map(x => [x.id, x]));
+  const set = (x, s, at, note = "") => { x.status = s; x.hist.push({ t: at, s, note }); };
+  const enter = (x, at) => { x.queuedAt = at; set(x, x.after.length ? "waiting" : "queued", at, "delegated"); };
+  for (const x of T) if (!x.followUp) enter(x, 0);
+  let now = 0;
+  for (; now < 7200; now++) {
+    for (const x of T) {
+      const of = x.followUp && by[x.followUp.of];
+      if (x.status === null && of && of.status === "done:1" && now >= of.endT + x.followUp.delay) enter(x, now);
+    }
+    for (const x of T) {
+      if (x.status === "starting" && now >= x.startT + x.cold) set(x, "running", now);
+      if (x.status === "running" && now >= x.startT + x.cold + x.dur) {
+        x.endT = now; set(x, x.fail ? "done:1" : "done:0", now, x.fail ? (x.note || "exit 1") : "answer collected, task suspended");
+        for (const q of T) if (q.status === "queued") q.nextTry = 0;   // a worker freed up: retry now
+      }
+    }
+    for (let changed = true; changed;) {         // releases and skips cascade along chains
+      changed = false;
+      for (const x of T.filter(x => x.status === "waiting")) {
+        const deps = x.after.map(a => by[a]), bad = deps.filter(d => FAILED.includes(d.status));
+        if (bad.length) { set(x, "skipped", now, `upstream ${bad.map(d => d.id).join(", ")} did not succeed`); changed = true; }
+        else if (deps.every(d => d.status === "done:0")) { x.queuedAt = now; set(x, "queued", now, `released with answers from ${x.after.join(", ")}`); changed = true; }
+      }
+    }
+    let busy = T.filter(x => x.status === "running" || x.status === "starting").length;
+    const ready = T.filter(x => x.status === "queued" && x.nextTry <= now)
+      .sort((a, b) => a.queuedAt - b.queuedAt || a.i - b.i).slice(0, Math.max(0, live - busy));
+    for (const x of ready) {                       // oldest first, in parallel
+      x.attempts++;
+      if (busy < cap) { busy++; x.startT = now; x.cold = x.ws ? WARM_S : COLD_S; set(x, "starting", now, x.attempts > 1 ? `started after ${x.attempts - 1} retries` : ""); }
+      else { const d = RETRY[Math.min(x.attempts, RETRY.length) - 1]; x.nextTry = now + d; x.hist.push({ t: now, s: "queued", note: `cluster full (ResourceExhausted), retry in ${d}s`, retry: true, until: now + d }); }
+    }
+    const live_ = T.some(x => PENDING.includes(x.status));
+    const coming = T.some(x => x.status === null && x.followUp && by[x.followUp.of].status === "done:1");
+    if (!live_ && !coming && now > 0) break;
+  }
+  return { tasks: T, end: now + 5 };
+}
+
+const stateAt = (x, time) => { let s = null; for (const h of x.hist) if (h.t <= time) s = h; return s; };
+
+// ---- layout ---------------------------------------------------------------
+function layout(tasks, workspace) {
+  const by = Object.fromEntries(tasks.map(x => [x.id, x])), depth = {};
+  const d = x => depth[x.id] ??= Math.max(x.followUp && by[x.followUp.of] ? d(by[x.followUp.of]) + 1 : 0,
+                                          ...x.after.filter(a => by[a]).map(a => d(by[a]) + 1));
+  tasks.forEach(d);
+  const off = workspace ? 1 : 0, cols = {};
+  tasks.forEach(x => (cols[depth[x.id] + off] ??= []).push(x));
+  const W = 150, GAP = 46, ROW = 50, rows = Math.max(...Object.values(cols).map(c => c.length), 1);
+  const pos = {};
+  for (const [c, xs] of Object.entries(cols))
+    xs.forEach((x, r) => pos[x.id] = { x: 16 + c * (W + GAP), y: 18 + (rows - xs.length) * ROW / 2 + r * ROW });
+  if (workspace) pos["@ws"] = { x: 16, y: 18 + (rows - 1) * ROW / 2 };
+  const ncols = Math.max(...Object.keys(cols).map(Number)) + 1;
+  return { pos, W, H: 34, width: 16 * 2 + ncols * W + (ncols - 1) * GAP, height: rows * ROW + 24 };
+}
+
+// ---- rendering ------------------------------------------------------------
+const $ = id => document.getElementById(id);
+const NS = "http://www.w3.org/2000/svg";
+const el = (tag, attrs = {}, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); parent?.appendChild(e); return e; };
+let cur = null, sim = null, T = 0, playing = true, last = 0, staticMode = false, prefix = "";
+
+function drawDag(time) {
+  const svg = $("dag"); svg.innerHTML = "";
+  const L = layout(sim.tasks, cur.workspace);
+  svg.setAttribute("viewBox", `0 0 ${Math.max(L.width, 600)} ${L.height}`);
+  svg.style.maxHeight = L.height * 1.4 + "px";
+  const defs = el("defs", {}, svg);
+  for (const [id, c] of [["a", css("--dim")], ["f", css("--follow")]]) {
+    const m = el("marker", { id, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto" }, defs);
+    el("path", { d: "M0,0L10,5L0,10z", fill: c }, m);
+  }
+  const edge = (a, b, style) => {
+    const x1 = a.x + L.W, y1 = a.y + L.H / 2, x2 = b.x, y2 = b.y + L.H / 2, mx = (x1 + x2) / 2;
+    el("path", { d: `M${x1},${y1}C${mx},${y1} ${mx},${y2} ${x2 - 2},${y2}`, fill: "none", ...style }, svg);
+  };
+  for (const x of sim.tasks) {
+    const show = staticMode || stateAt(x, time) || !x.followUp;
+    for (const a of x.after) if (L.pos[a]) edge(L.pos[a], L.pos[x.id], { stroke: css("--dim"), "stroke-width": 1.3, "marker-end": "url(#a)", opacity: show ? 1 : .25 });
+    if (x.followUp && L.pos[x.followUp.of]) edge(L.pos[x.followUp.of], L.pos[x.id], { stroke: css("--follow"), "stroke-dasharray": "5 4", "stroke-width": 1.5, "marker-end": "url(#f)", opacity: show ? 1 : .25 });
+    if (x.ws) edge(L.pos["@ws"], L.pos[x.id], { stroke: css("--ws"), "stroke-dasharray": "2 3", "stroke-width": 1.3 });
+  }
+  if (cur.workspace) {
+    const p = L.pos["@ws"], g = el("g", { class: "node" }, svg);
+    el("rect", { x: p.x, y: p.y, width: L.W, height: L.H, rx: 17, fill: "#f5f3ff", stroke: css("--ws") }, g);
+    el("text", { x: p.x + 12, y: p.y + 15 }, g).textContent = "⛁ " + cur.workspace;
+    el("text", { x: p.x + 12, y: p.y + 28, class: "sub" }, g).textContent = "Workspace: repo + deps, Ready";
+  }
+  for (const x of sim.tasks) {
+    const p = L.pos[x.id], st = staticMode ? { s: x.status, note: x.note || "" } : stateAt(x, time);
+    const s = st ? st.s : null, g = el("g", { class: "node " + (s || "") }, svg);
+    const color = s ? css(COLOR[s] || "--skipped") : css("--waiting");
+    const filled = ["running", "done:0", "done:1", "failed-to-start"].includes(s);
+    el("rect", { x: p.x, y: p.y, width: L.W, height: L.H, rx: 6, fill: filled ? color : s === "queued" ? "#fef3c7" : s === "starting" ? "#dbeafe" : "#fff",
+                 stroke: color, "stroke-dasharray": s === null || s === "skipped" || s === "waiting" ? "4 3" : "", opacity: s === null ? .45 : 1 }, g);
+    const label = el("text", { x: p.x + 10, y: p.y + 15, fill: filled ? "#fff" : css("--ink") }, g);
+    label.textContent = (x.ws ? "⛁ " : "") + x.id.slice(0, 20);
+    const sub = el("text", { x: p.x + 10, y: p.y + 28, class: "sub", fill: filled ? "#fff" : "" }, g);
+    if (filled) sub.style.fill = "rgba(255,255,255,.85)";
+    sub.textContent = s === null ? (x.followUp ? "only if " + x.followUp.of + " fails" : "") : statusText(x, st, time);
+    g.onclick = () => showDetail(x);
+  }
+}
+
+function statusText(x, st, time) {
+  const s = st.s;
+  if (s === "running" && !staticMode) return `running ${Math.round(time - x.startT - x.cold)}s`;
+  if (s === "queued" && st.until > time) return `cluster full · retry ${Math.round(st.until - time)}s`;
+  return { "done:0": "done", "done:1": "failed" }[s] || s;
+}
+
+function drawStats(time) {
+  const count = s => sim.tasks.filter(x => (staticMode ? x.status : stateAt(x, time)?.s) === s).length;
+  const busy = count("running") + count("starting");
+  const items = staticMode
+    ? [["--ok", "done", count("done:0")], ["--fail", "failed", count("done:1") + count("failed-to-start")],
+       ["--skipped", "skipped/cancelled", count("skipped") + count("cancelled") + count("suspended")], ["--running", "running", count("running")],
+       ["--queued", "queued", count("queued")], ["--waiting", "waiting", count("waiting")]]
+    : [["--running", `occupying workers ${busy}/${cur.cap}`, ""], ["--queued", "queued", count("queued")], ["--waiting", "waiting on inputs", count("waiting")],
+       ["--ok", "done", count("done:0")], ["--fail", "failed", count("done:1")], ["--skipped", "skipped", count("skipped")]];
+  $("stats").innerHTML = items.map(([c, l, n]) => `<span><i class="dot" style="background:var(${c})"></i>${l} <b>${n}</b></span>`).join("");
+}
+
+function drawGantt(time) {
+  const svg = $("gantt"); svg.innerHTML = "";
+  const rows = sim.tasks, LW = 130, RH = 20, W = 900, x = s => LW + (s / sim.end) * (W - LW - 10);
+  svg.setAttribute("viewBox", `0 0 ${W} ${rows.length * RH + 26}`);
+  for (let s = 0; s <= sim.end; s += sim.end > 900 ? 300 : sim.end > 300 ? 60 : 30) {
+    el("line", { x1: x(s), x2: x(s), y1: 0, y2: rows.length * RH, stroke: css("--line") }, svg);
+    el("text", { x: x(s), y: rows.length * RH + 16, "font-size": 10, fill: css("--dim"), "text-anchor": "middle" }, svg).textContent = fmt(s);
+  }
+  rows.forEach((r, i) => {
+    const y = i * RH + 3;
+    el("text", { x: 0, y: y + 11, "font-size": 11, fill: css("--ink") }, svg).textContent = r.id.slice(0, 19);
+    const segs = r.hist.filter(h => !h.retry);
+    segs.forEach((h, j) => {
+      if (!PENDING.includes(h.s)) {
+        el("circle", { cx: x(h.t), cy: y + 7, r: 4, fill: css(COLOR[h.s]) }, svg);
+        return;
+      }
+      const end = j + 1 < segs.length ? segs[j + 1].t : sim.end;
+      el("rect", { x: x(h.t), y: y + (h.s === "waiting" ? 5 : 1), width: Math.max(1, x(end) - x(h.t)), height: h.s === "waiting" ? 4 : 12, rx: 2,
+                   fill: css(COLOR[h.s]), opacity: h.s === "queued" ? .75 : 1 }, svg);
+    });
+    r.hist.filter(h => h.retry).forEach(h => el("line", { x1: x(h.t), x2: x(h.t), y1: y - 1, y2: y + 15, stroke: "#b45309", "stroke-width": 1.5 }, svg));
+  });
+  el("line", { x1: x(time), x2: x(time), y1: 0, y2: rows.length * RH, stroke: css("--ink"), "stroke-width": 1.2 }, svg);
+}
+
+function drawCalls() {
+  if (staticMode) { $("calls").textContent = cur.calls; return; }
+  const q = s => JSON.stringify(s), lines = [];
+  if (cur.workspace) lines.push(`create_workspace(${q(cur.workspace)}, git_repos=[…], setup_commands=[…])`);
+  const turn1 = cur.tasks.filter(x => !x.followUp), later = cur.tasks.filter(x => x.followUp);
+  lines.push("# turn 1: the whole plan at once", ...turn1.map(call), `wait(600, "collect")`);
+  if (later.length) lines.push("", `# next turn, after judging ${later[0].followUp.of}'s failure`, ...later.map(call), `wait(600, "collect")`);
+  lines.push("", "finish(\"success\", report)");
+  $("calls").textContent = lines.join("\n");
+  function call(x) {
+    const a = [q(x.id), `"<brief>"`];
+    if (x.after.length) a.push(`after=[${x.after.map(q).join(", ")}]`);
+    if (x.ws) a.push(`workspace=${q(cur.workspace)}`);
+    if (x.note && x.followUp) a.push(x.note);
+    return `delegate(${a.join(", ")})`;
+  }
+}
+
+function showDetail(x) {
+  if (staticMode) { $("detail").textContent = `${x.id}\nstatus: ${x.status}\n${x.after.length ? "after: " + x.after.join(", ") + "\n" : ""}\n${x.goal || ""}`; return; }
+  $("detail").textContent = `${x.id}${x.after.length ? "\nafter: " + x.after.join(", ") : ""}${x.ws ? "\nworkspace: " + cur.workspace + " (warm start)" : ""}\n\n` +
+    x.hist.map(h => `${fmt(h.t).padStart(6)}  ${h.s}${h.note ? "  — " + h.note : ""}`).join("\n");
+}
+
+const fmt = s => s >= 60 ? `${Math.floor(s / 60)}m${String(Math.round(s % 60)).padStart(2, "0")}` : `${Math.round(s)}s`;
+
+function render() {
+  drawDag(T); drawStats(T);
+  if (!staticMode) { drawGantt(T); $("clock").textContent = `${fmt(T)} / ${fmt(sim.end)}`; $("scrub").value = Math.round(T / sim.end * 1000); }
+}
+
+function select(p) {
+  cur = p; staticMode = false;
+  document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.key === p.key));
+  $("name").textContent = p.name; $("blurb").textContent = p.blurb;
+  $("cap").value = p.cap; $("live").value = p.live;
+  $("controls").style.display = ""; $("ganttCard").style.display = "";
+  rerun(); T = 0; playing = true; $("play").textContent = "❚❚ pause";
+  $("detail").textContent = "Click a task."; $("detail").classList.add("muted");
+}
+
+function rerun() {
+  cur.cap = +$("cap").value; cur.live = +$("live").value;
+  $("capv").textContent = cur.cap; $("livev").textContent = cur.live;
+  sim = simulate(cur, cur.cap, cur.live); T = Math.min(T, sim.end); drawCalls(); render();
+}
+
+function loop(ts) {
+  const dt = (ts - last) / 1000; last = ts;
+  if (playing && !staticMode && sim) {
+    T += dt * sim.end / 14;                     // the whole run in ~14s
+    if (T >= sim.end) { T = sim.end; playing = false; $("play").textContent = "▶ replay"; }
+    render();
+  }
+  requestAnimationFrame(loop);
+}
+
+// ---- a real session -------------------------------------------------------
+function loadSession(json) {
+  const st = JSON.parse(json), d = st.delegated || {};
+  const names = Object.keys(d), pre = names.length ? names[0].split("-")[0] + "-" : "";
+  const short = n => n.startsWith(pre) ? n.slice(pre.length) : n;
+  const tasks = names.map((n, i) => ({ id: short(n), i, after: (d[n].after || []).map(short), status: d[n].status, goal: d[n].goal,
+                                       ws: !!(d[n].spec && d[n].spec.workspace), hist: [] }));
+  const ws = tasks.find(x => x.ws) ? names.map(n => d[n].spec?.workspace).find(Boolean) : null;
+  cur = { key: "@session", name: st.id, blurb: `${st.status}${st.result ? " (" + st.result + ")" : ""} · ${st.turns} turns · goal: ${st.goal.slice(0, 120)}`,
+          workspace: ws, tasks, cap: st.config?.max_live_tasks || 10,
+          calls: names.map(n => `delegate(${JSON.stringify(short(n))}${d[n].after?.length ? `, after=[${d[n].after.map(a => JSON.stringify(short(a))).join(", ")}]` : ""}${d[n].spec?.workspace ? `, workspace=${JSON.stringify(d[n].spec.workspace)}` : ""})   # ${d[n].status}`).join("\n") || "(no delegated tasks)" };
+  sim = { tasks, end: 1 }; staticMode = true;
+  document.querySelectorAll("nav button").forEach(b => b.classList.remove("on"));
+  $("name").textContent = cur.name; $("blurb").textContent = cur.blurb;
+  $("controls").style.display = "none"; $("ganttCard").style.display = "none";
+  drawCalls(); render();
+}
+
+// ---- wiring ---------------------------------------------------------------
+for (const p of PATTERNS) {
+  const b = document.createElement("button");
+  b.dataset.key = p.key; b.innerHTML = `<b>${p.name}</b><span>${p.blurb}</span>`; b.onclick = () => select(p);
+  $("nav").appendChild(b);
+}
+const lbl = document.createElement("label");
+lbl.className = "load"; lbl.innerHTML = `Open a real session<br><code>sessions/&lt;id&gt;/session.json</code><input type="file" accept=".json">`;
+lbl.querySelector("input").onchange = e => e.target.files[0]?.text().then(loadSession);
+$("nav").appendChild(lbl);
+document.body.ondragover = e => e.preventDefault();
+document.body.ondrop = e => { e.preventDefault(); e.dataTransfer.files[0]?.text().then(loadSession); };
+
+$("legend").innerHTML = [["--waiting", "waiting on inputs (not created yet)"], ["--queued", "queued (created, Suspended)"], ["--starting", "starting"],
+  ["--running", "running"], ["--ok", "done"], ["--fail", "failed"], ["--skipped", "skipped"], ["--ws", "workspace binding"], ["--follow", "follow-up delegated next turn"]]
+  .map(([c, l]) => `<span><i class="dot" style="background:var(${c})"></i> ${l}</span>`).join("");
+$("play").onclick = () => { if (T >= sim.end) T = 0; playing = !playing; $("play").textContent = playing ? "❚❚ pause" : "▶ play"; };
+$("scrub").oninput = e => { T = e.target.value / 1000 * sim.end; playing = false; $("play").textContent = "▶ play"; render(); };
+$("cap").oninput = rerun; $("live").oninput = rerun;
+select(PATTERNS[1]);
+requestAnimationFrame(ts => { last = ts; loop(ts); });
+</script>
+</body>
+</html>
