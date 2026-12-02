@@ -84,10 +84,15 @@ def no_adaptive_post(self, url, body, headers):
 
 
 llm.LLM._post = no_adaptive_post
-haiku = llm.LLM(["claude-haiku-4-5-20251001"])
-haiku.generate("sys", history[:1], DECLARATIONS)
-haiku.generate("sys", history[:1], DECLARATIONS)
+old = llm.LLM(["claude-old-1"])
+old.generate("sys", history[:1], DECLARATIONS)
+old.generate("sys", history[:1], DECLARATIONS)
 assert [p["type"] for p in posts] == ["adaptive", "enabled", "enabled"], posts
+
+# Haiku 4.5 is known not to have it: straight to the (low by default) fixed budget.
+posts.clear()
+llm.LLM(["claude-haiku-4-5-20251001"]).generate("sys", history[:1], DECLARATIONS)
+assert posts == [{"type": "enabled", "budget_tokens": 1024}], posts
 assert llm.DEFAULT_MODELS[0] == "claude-haiku-4-5-20251001"
 
 print("ok")

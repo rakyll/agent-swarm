@@ -7,6 +7,7 @@ import json
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import agents
@@ -22,7 +23,7 @@ except ImportError:  # manifests are applied as-is without PyYAML
 MAX_RESULT_CHARS = 12_000
 MAX_DOC_CHARS = 60_000  # skills are reference material; allow more
 MAX_WAIT_S = 900
-WAIT_POLL_S = 15  # wait() checks task states this often and returns early on a change
+WAIT_POLL_MIN_S, WAIT_POLL_S = 2, 10  # wait() polls tasks, backing off from 2s to 10s; returns on a change
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 LIVE_STATES = ("running", "resuming")
 SESSION_LABEL = "swarm.session"
@@ -53,6 +54,15 @@ def describe_task(delegated: dict, name: str, max_live: int) -> str:
     if s in BLOCKED and rec.get("reason"):
         return f"{s}: {rec['reason'].strip().splitlines()[0][:200]}"
     return s + (f" -> {rec['output']}" if rec.get("output") else "")
+
+
+def _parallel(fn, items) -> list:
+    """fn over items concurrently (ax calls are subprocesses, so threads suffice); results in order."""
+    items = list(items)
+    if len(items) <= 1:
+        return [fn(i) for i in items]
+    with ThreadPoolExecutor(min(len(items), 16)) as ex:
+        return list(ex.map(fn, items))
 
 
 class _Null:
@@ -194,6 +204,10 @@ class Toolbox:
         self.spinner = spinner  # ui.Spinner, or None when not on a TTY
         self._reflected = False
         self._last_states: dict[tuple[str, str], str] = {}
+        # While a turn's tool calls run, delegate only creates tasks; the orchestrator then calls
+        # end_turn() to start them all at once. Notes from that go out with the next wait/task_results.
+        self.deferred = False
+        self._notes: list[str] = []
 
     @property
     def cfg(self):
@@ -393,8 +407,21 @@ class Toolbox:
             return {"error": err}
         self.s.save()
         self.s.event("delegated", task=name, goal=goal, workspace=workspace, command=command, after=deps)
-        self._pump()
-        return f"task {name}: {describe_task(d, name, self.cfg.max_live_tasks)}. Collect it with wait / task_results."
+        if self.deferred:
+            state = "waiting for " + ", ".join(deps) if deps else "queued; it starts as soon as this turn's calls are done"
+        else:
+            self._pump()
+            state = describe_task(d, name, self.cfg.max_live_tasks)
+        return f"task {name}: {state}. Collect it with wait / task_results."
+
+    def end_turn(self):
+        """Start what this turn delegated, in one parallel batch."""
+        self.deferred = False
+        self._notes += self._pump()
+
+    def _take_notes(self) -> list[str]:
+        notes, self._notes = self._notes, []
+        return notes
 
     # ---- scheduling ------------------------------------------------------
     def _create(self, name: str) -> str | None:
@@ -457,19 +484,17 @@ class Toolbox:
 
         now = time.time()
         running = sum(1 for r in d.values() if r["status"] == "running")
-        for name, rec in d.items():  # oldest first
-            if rec["status"] != "queued" or rec.get("next_try", 0) > now:
-                continue
-            if running >= self.cfg.max_live_tasks:
-                break
-            res = self.ax.resume(name, rec["atespace"], timeout=600)
+        ready = [n for n, r in d.items() if r["status"] == "queued" and r.get("next_try", 0) <= now]
+        ready = ready[:max(0, self.cfg.max_live_tasks - running)]  # oldest first
+        results = _parallel(lambda n: self.ax.resume(n, d[n]["atespace"], timeout=600), ready)
+        for name, res in zip(ready, results):
+            rec = d[name]
             rec["attempts"] = rec.get("attempts", 0) + 1
             touched = True
             if res.ok:
                 rec["status"], rec["started"] = "running", time.time()
                 rec.pop("next_try", None)
                 rec.pop("reason", None)
-                running += 1
                 self.s.event("task_started", task=name, attempts=rec["attempts"],
                              queued_s=round(rec["started"] - rec.get("queued_at", rec["started"])))
             elif any(m in res.out for m in CAPACITY_ERRORS):
@@ -477,7 +502,6 @@ class Toolbox:
                 rec["next_try"], rec["reason"] = time.time() + delay, "cluster full"
                 if rec["attempts"] == 1:
                     self.s.event("queued", task=name, reason="cluster full", retry_s=delay)
-                break  # no room for this one, so none for the rest either
             else:
                 rec["status"], rec["reason"] = "failed-to-start", _tail(res.render(), 1500)
                 self.s.event("start_failed", task=name, error=rec["reason"])
@@ -494,37 +518,53 @@ class Toolbox:
             names = [n if n in d else self._named(n) for n in names]
         else:
             names = self._running_delegated()
-        reports = [self._collect(n, int(tail_chars)) if d.get(n, {}).get("status") not in ("waiting", "queued")
-                   else f"## {n}: {describe_task(d, n, self.cfg.max_live_tasks)}" for n in names]
+        pending = [n for n in names if d.get(n, {}).get("status") in ("waiting", "queued")]
+        reports = self._take_notes() + self._collect([n for n in names if n not in pending], int(tail_chars))
+        reports += [f"## {n}: {describe_task(d, n, self.cfg.max_live_tasks)}" for n in pending]
         reports += self._pump()
         if not reports:
             return "no delegated task is running. All tasks:\n" + self._delegated_table()
         return "\n\n".join(reports) + "\n\nAll tasks:\n" + self._delegated_table()
 
-    def _collect(self, name: str, tail: int) -> str:
-        """Check one delegated task; record, save and free it once done. Returns a report block."""
-        rec = self.s.state.delegated.get(name)
-        if rec is None:
-            return f"## {name}\nnot a delegated task of this session"
-        if rec["status"].startswith("done") and rec.get("output"):
-            return f"## {name}: {rec['status']}\n{_tail(Path(rec['output']).read_text(), tail)}"
-        res = self.ax.ssh(name, agents.COLLECT_CMD % {"tail": 200_000}, rec["atespace"], timeout=60)
-        status, output = agents.parse_collect(res.out) if res.ok else ("unknown", "")
-        if status == "unknown":
-            state = self._task_states().get((rec["atespace"], name), "gone")
-            return f"## {name}: could not read status (task state: {state})\n{_tail(res.out, 1500)}"
-        if status == "running":
-            return f"## {name}: running"
-        rec["status"] = status
-        p = self.s.root / "outputs" / "tasks" / f"{name}.md"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(output)
-        rec["output"] = str(p)
-        self.s.save()
-        self.s.event("task_done", task=name, status=status, output=str(p), chars=len(output))
-        self.ax.suspend(name, rec["atespace"])  # free the slot; resume it to look around again
-        self._task_states()
-        return f"## {name}: {status} (task suspended; full answer in {p})\n{_tail(output, tail) or '(no output)'}"
+    def _collect(self, names: list[str], tail: int) -> list[str]:
+        """Check delegated tasks in parallel; record, save and free the finished ones. Returns report blocks."""
+        d = self.s.state.delegated
+        check = [n for n in names if n in d and not (d[n]["status"].startswith("done") and d[n].get("output"))]
+        fetched = dict(zip(check, _parallel(
+            lambda n: self.ax.ssh(n, agents.COLLECT_CMD % {"tail": 200_000}, d[n]["atespace"], timeout=60), check)))
+        reports, finished, states = [], [], None
+        for name in names:
+            rec = d.get(name)
+            if rec is None:
+                reports.append(f"## {name}\nnot a delegated task of this session")
+                continue
+            if name not in fetched:
+                reports.append(f"## {name}: {rec['status']}\n{_tail(Path(rec['output']).read_text(), tail)}")
+                continue
+            res = fetched[name]
+            status, output = agents.parse_collect(res.out) if res.ok else ("unknown", "")
+            if status == "unknown":
+                states = states if states is not None else self._task_states()
+                state = states.get((rec["atespace"], name), "gone")
+                reports.append(f"## {name}: could not read status (task state: {state})\n{_tail(res.out, 1500)}")
+                continue
+            if status == "running":
+                reports.append(f"## {name}: running")
+                continue
+            rec["status"] = status
+            p = self.s.root / "outputs" / "tasks" / f"{name}.md"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(output)
+            rec["output"] = str(p)
+            self.s.event("task_done", task=name, status=status, output=str(p), chars=len(output))
+            finished.append(name)
+            reports.append(f"## {name}: {status} (task suspended; full answer in {p})\n"
+                           f"{_tail(output, tail) or '(no output)'}")
+        if finished:
+            self.s.save()
+            _parallel(lambda n: self.ax.suspend(n, d[n]["atespace"]), finished)  # free the slots
+            self._task_states()
+        return reports
 
     def _running_delegated(self) -> list[str]:
         return [n for n, v in self.s.state.delegated.items() if v["status"] == "running"]
@@ -555,18 +595,19 @@ class Toolbox:
     def t_wait(self, seconds, reason):
         seconds = max(1, min(int(seconds), MAX_WAIT_S))
         d = self.s.state.delegated
-        events = self._pump()
+        events = self._take_notes() + self._pump()
         if not events and not any(r["status"] in PENDING for r in d.values()):
             return "nothing to wait for: no delegated task is running, queued or waiting.\n\nAll tasks:\n" + \
                 self._delegated_table()
         start = time.time()
         ctx = self.spinner(f"waiting: {reason}", total=seconds) if self.spinner else _Null()
+        poll = min(WAIT_POLL_MIN_S, WAIT_POLL_S)
         with ctx:
             while not events and (left := seconds - (time.time() - start)) > 0:
-                time.sleep(min(WAIT_POLL_S, left))
+                time.sleep(min(poll, left))
+                poll = min(poll * 1.5, WAIT_POLL_S)
                 # Delegated agents finish while their task stays Running, so look at their status files.
-                events = [r for r in (self._collect(n, 2000) for n in self._running_delegated())
-                          if not r.endswith(": running")]
+                events = [r for r in self._collect(self._running_delegated(), 2000) if not r.endswith(": running")]
                 events += self._pump()  # start what the finished tasks unblocked or freed room for
         waited = round(time.time() - start)
         out = f"waited {waited}s" + (" (returned early)" if events else "") + ".\n\nAll tasks:\n" + \

@@ -75,14 +75,15 @@ def run_tool(name, args):
     return {"error": f"unknown tool {name}"}
 
 
-def generate(models, contents):
+def generate(models, contents, thinking="low"):
     key = os.environ.get("GEMINI_API_KEY", "placeholder")
     last = None
     for model in models:
         for attempt in range(3):
             body = {"systemInstruction": {"parts": [{"text": SYSTEM.format(ws=WS)}]},
                     "contents": [for_model(c, model) for c in contents],
-                    "tools": [{"functionDeclarations": TOOLS}]}
+                    "tools": [{"functionDeclarations": TOOLS}],
+                    "generationConfig": {"thinkingConfig": {"thinkingLevel": thinking}}}
             req = urllib.request.Request(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 data=json.dumps(body).encode(), headers={"x-goog-api-key": key, "content-type": "application/json"})
@@ -130,7 +131,7 @@ def main():
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     contents = [{"role": "user", "parts": [{"text": goal}]}]
     for step in range(int(cfg.get("max_steps", 40))):
-        content = generate(models, contents)
+        content = generate(models, contents, cfg.get("thinking", "low"))
         contents.append(content)
         calls = [p["functionCall"] for p in content["parts"] if "functionCall" in p]
         if not calls:

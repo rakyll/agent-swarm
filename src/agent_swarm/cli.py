@@ -31,6 +31,8 @@ def main(argv: list[str] | None = None):
     n.add_argument("--verifier-models", help="fallback chain for the goal verifier (default: same as --models); "
                    "a different provider gives a more independent check")
     n.add_argument("--no-verify", action="store_true", help="finish without checking the report against task answers")
+    n.add_argument("--thinking", choices=["low", "medium", "high"], default="low",
+                   help="how much the orchestrator thinks per turn; low is fastest")
     n.add_argument("--max-turns", type=int, default=60)
     n.add_argument("--max-live-tasks", type=int, default=10)
     n.add_argument("--dry-run", action="store_true", help="do not execute mutating ax commands")
@@ -85,7 +87,7 @@ def cmd_new(a):
     if goal.startswith("@"):
         goal = open(goal[1:]).read()
     models = _split(a.models or os.environ.get("SWARM_MODELS", ""))
-    cfg = Config(atespace=a.atespace, models=models or DEFAULT_MODELS, max_turns=a.max_turns,
+    cfg = Config(atespace=a.atespace, models=models or DEFAULT_MODELS, thinking=a.thinking, max_turns=a.max_turns,
                  max_live_tasks=a.max_live_tasks, dry_run=a.dry_run, debug_tasks=not a.no_debug_tasks,
                  allow_foreign=a.allow_foreign, interactive=not a.non_interactive,
                  agent_image=a.agent_image, agent_gateway=a.agent_gateway, credential_uri=a.credential_uri,

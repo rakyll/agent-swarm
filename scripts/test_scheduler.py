@@ -71,6 +71,15 @@ tb.t_delegate("h", "after g", after=["g"])
 print(tb.t_suspend_task("g"))
 assert [d[n(x)]["status"] for x in "fgh"] == ["running", "cancelled", "skipped"], d
 
+# Within a turn, delegate only creates; end_turn starts the batch together (and releases dependents).
+tb.deferred = True
+for x in ("p1", "p2", "p3"):
+    assert "starts as soon as this turn's calls are done" in tb.t_delegate(x, "parallel piece")
+assert [d[n(x)]["status"] for x in ("p1", "p2", "p3")] == ["queued"] * 3, d
+tb.end_turn()
+assert [d[n(x)]["status"] for x in ("p1", "p2", "p3")] == ["running"] * 3, d
+assert not tb.deferred
+
 # Wait collects everything still running, then there is nothing left to wait for.
 while any(r["status"] in tools.PENDING for r in d.values()):
     tb.t_wait(30, "drain")

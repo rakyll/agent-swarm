@@ -56,6 +56,7 @@ Common flags for `new`:
 | `--models` | Haiku 4.5, then Gemini | orchestrator model fallback chain |
 | `--verifier-models` | same as `--models` | verifier model chain |
 | `--no-verify` | off | skip the verifier |
+| `--thinking` | `low` | orchestrator thinking per turn (`low`, `medium`, `high`); low is fastest |
 | `--max-turns` | 60 | orchestrator turn budget |
 | `--max-live-tasks` | 10 | concurrent task cap |
 | `--agent-image` | `python:3.12-slim` | image for agent tasks (digest-pinned) |
@@ -87,6 +88,9 @@ Use `-v` for full output or `-q` for decisions only. Run `./swarm new -h` for ev
     all succeed, with their answers appended to its brief. If one of them fails, it is skipped.
     This way a whole pipeline can be planned in one turn.
   - `suspend_task` on a task that hasn't started cancels it, and skips the tasks waiting on it.
+  - Tasks delegated in one turn start together when the turn's calls are done. Starts,
+    result checks and suspends run in parallel. `wait` polls every 2s, backing off to 10s, and
+    returns as soon as anything changes.
 - **Credentials:** tasks never see the Gemini key. A per-session Gateway adds it to requests to
   the Gemini API, and allows GitHub and PyPI.
 - **Models:** `claude-*` models use the Anthropic API and everything else uses Gemini. Models

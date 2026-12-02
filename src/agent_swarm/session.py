@@ -36,6 +36,7 @@ def new_session_id(goal: str) -> str:
 class Config:
     atespace: str = "default"
     models: list[str] = field(default_factory=list)
+    thinking: str = "low"        # orchestrator thinking level: low (fastest), medium or high
     max_turns: int = 60
     max_live_tasks: int = 10
     dry_run: bool = False

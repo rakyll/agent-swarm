@@ -17,7 +17,9 @@ BASE_URL = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googlea
 ANTHROPIC_BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
 ANTHROPIC_VERSION = "2023-06-01"
 ANTHROPIC_MAX_TOKENS = 16000
-FIXED_THINKING = {"type": "enabled", "budget_tokens": ANTHROPIC_MAX_TOKENS // 2}
+# Thinking budget for Claude models without adaptive thinking, per thinking level.
+THINKING_BUDGET = {"low": 1024, "medium": 4000, "high": 8000}
+NO_ADAPTIVE = ("claude-haiku-4-5",)  # known to reject adaptive thinking: skip the failing first call
 
 # The cheapest Claude model first, then Gemini: gemini-4-hydrogen (as in ~/ax/hack/tour.sh)
 # and the latest Flash and Pro. Models without an API key are skipped, so this works with
@@ -69,7 +71,7 @@ class LLM:
     """
 
     def __init__(self, models: list[str], timeout: float = 240, attempts_per_model: int = 2,
-                 thinking_level: str = "high"):
+                 thinking_level: str = "low"):
         self.models = models or DEFAULT_MODELS
         self.gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         self.anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -79,7 +81,8 @@ class LLM:
         self.attempts = attempts_per_model
         self.thinking_level = thinking_level
         self._cooldown: dict[str, float] = {}  # model -> time it may be tried again
-        self._fixed_thinking: set[str] = set()  # Claude models that rejected adaptive thinking
+        self._fixed_thinking: set[str] = {m for m in self.models if m.startswith(NO_ADAPTIVE)}
+        self.fixed_thinking = {"type": "enabled", "budget_tokens": THINKING_BUDGET.get(thinking_level, 1024)}
 
     def _key(self, model: str) -> str | None:
         return self.anthropic_key if _is_claude(model) else self.gemini_key
@@ -173,7 +176,7 @@ class LLM:
         last = next((m for m in reversed(messages) if m["role"] == "assistant"), None)
         if not last or last["content"][0]["type"] in ("thinking", "redacted_thinking") or \
                 not any(b["type"] == "tool_use" for b in last["content"]):
-            body["thinking"] = FIXED_THINKING if model in self._fixed_thinking else {"type": "adaptive"}
+            body["thinking"] = self.fixed_thinking if model in self._fixed_thinking else {"type": "adaptive"}
         headers = {"x-api-key": self.anthropic_key, "anthropic-version": ANTHROPIC_VERSION}
         url = f"{ANTHROPIC_BASE_URL}/v1/messages"
         try:
@@ -185,7 +188,7 @@ class LLM:
                 raise
             # Older models (e.g. Haiku 4.5) lack adaptive thinking: use a fixed budget from now on.
             self._fixed_thinking.add(model)
-            body["thinking"] = FIXED_THINKING
+            body["thinking"] = self.fixed_thinking
             data = self._post(url, body, headers)
         if data.get("stop_reason") == "refusal":
             raise LLMError("model refused")

@@ -32,8 +32,8 @@ class Orchestrator:
         if self.ui.render not in session.listeners:
             session.listeners.append(self.ui.render)
         cfg = session.state.config
-        self.llm = LLM(cfg.models or DEFAULT_MODELS)
-        self.verifier = LLM(cfg.verifier_models) if cfg.verifier_models else self.llm
+        self.llm = LLM(cfg.models or DEFAULT_MODELS, thinking_level=cfg.thinking)
+        self.verifier = LLM(cfg.verifier_models, thinking_level=cfg.thinking) if cfg.verifier_models else self.llm
         self.tools = Toolbox(session, AX(cfg.atespace, cfg.dry_run), spinner=self.spin if self.spin.enabled else None)
 
     def run(self, extra_turns: int | None = None) -> str:
@@ -73,12 +73,16 @@ class Orchestrator:
                 nudges = 0
 
                 responses, stop = [], None
-                for call in reply.calls:
-                    result, stop = self._run_tool(call, stop)
-                    resp = {"name": call["name"], "response": result}
-                    if call.get("id"):
-                        resp["id"] = call["id"]
-                    responses.append({"functionResponse": resp})
+                self.tools.deferred = True  # delegate calls only create; start them together below
+                try:
+                    for call in reply.calls:
+                        result, stop = self._run_tool(call, stop)
+                        resp = {"name": call["name"], "response": result}
+                        if call.get("id"):
+                            resp["id"] = call["id"]
+                        responses.append({"functionResponse": resp})
+                finally:
+                    self._end_turn()
                 history.append({"role": "user", "parts": responses})
                 self._checkpoint(history)
 
@@ -142,6 +146,14 @@ class Orchestrator:
                 result = {"output": "acknowledged"}
         self.s.event("tool", name=name, args=args, result=result, secs=round(time.time() - t0, 1))
         return result, stop
+
+    def _end_turn(self):
+        d = self.s.state.delegated
+        n = sum(1 for r in d.values() if r["status"] == "queued" and not r.get("next_try"))
+        if not n:
+            return self.tools.end_turn()  # may still release tasks whose inputs are done
+        with self.spin(f"starting {n} task{'s' if n > 1 else ''}"):
+            self.tools.end_turn()
 
     def _verify(self, f: Finish) -> str | None:
         """Check a success/partial report against the evidence. Returns a rejection to send back, or
