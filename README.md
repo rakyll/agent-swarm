@@ -123,6 +123,27 @@ Everything for a session is in `./sessions/<id>/`:
 | `SWARM_GEMINI_CREDENTIAL_URI`, `SWARM_AGENT_GATEWAY` | same as the flags |
 | `AX_BIN` | `ax` |
 
+## Code layout
+
+`src/agent_swarm/`:
+
+| Module | Role |
+| --- | --- |
+| `cli.py` | `swarm` subcommands |
+| `orchestrator.py` | the turn loop: think, run tools, checkpoint, compact |
+| `prompts.py` | system prompt, rebuilt every turn |
+| `tool_specs.py` | tool declarations the model sees |
+| `tools.py` | tool handlers (`Toolbox.t_<name>`) |
+| `scheduler.py` | delegated task lifecycle: dependencies, admission, collection |
+| `resources.py` | the session's AX resources: naming, ownership, apply, task states |
+| `manifests.py` | manifest validation and serialization |
+| `agents.py` | manifest recipes for agent Tasks, Workspaces and Gateways |
+| `ax.py` | thin wrapper over the `ax` CLI |
+| `llm/` | model fallback chain (`client.py`) over `gemini.py` and `anthropic.py` |
+| `session.py`, `skills.py` | on-disk session state and skills |
+| `ui.py` | rendering of session events |
+| `task_agent.py` | the built-in agent that runs inside Tasks |
+
 ## Testing
 
 ```bash

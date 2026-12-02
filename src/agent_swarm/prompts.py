@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from .scheduler import describe_task
 from .session import Session
 from .skills import SkillStore
-from .tools import describe_task
 
 ROLE = """\
 You are the job orchestrator for AX, a Kubernetes-shaped control plane that runs sandboxed agent

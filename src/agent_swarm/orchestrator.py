@@ -1,4 +1,4 @@
-"""The orchestration loop: Gemini decides, tools act, the session records.
+"""The orchestration loop: the model decides, tools act, the session records.
 
 Everything observable is emitted as a session event; ui.Renderer draws them.
 """
@@ -10,14 +10,16 @@ import time
 import traceback
 
 from .ax import AX
-from .llm import DEFAULT_MODELS, LLM, LLMError
+from .llm import DEFAULT_MODELS, LLM, LLMError, Reply
 from .prompts import COMPACT_INSTRUCTION, build_system_prompt
 from .session import Session
-from .tools import DECLARATIONS, Finish, Pause, Toolbox
+from .tool_specs import DECLARATIONS
+from .tools import Finish, Pause, Toolbox
 from .ui import Renderer, Spinner
 
 COMPACT_CHARS = 500_000   # ~125k tokens of history before we summarize
 MAX_NUDGES = 3
+NUDGE = "No tool was called. Continue using tools, ask_user if blocked, or call finish if the goal is complete."
 # Tools that draw their own progress (or prompt), so no generic spinner.
 NO_SPINNER = {"wait", "ask_user", "update_notes", "create_skill", "finish", "read_skill"}
 
@@ -33,6 +35,7 @@ class Orchestrator:
         self.llm = LLM(cfg.models or DEFAULT_MODELS, thinking_level=cfg.thinking)
         self.tools = Toolbox(session, AX(cfg.atespace, cfg.dry_run), spinner=self.spin if self.spin.enabled else None)
 
+    # ---- entry points ----------------------------------------------------
     def run(self, extra_turns: int | None = None) -> str:
         st = self.s.state
         if extra_turns:
@@ -46,51 +49,10 @@ class Orchestrator:
         started, hint = time.time(), None
         self.s.event("run_started", session=st.id, max_turns=st.config.max_turns, dir=str(self.s.root))
 
-        history = self.s.load_history()
-        if not history:
-            history.append(_user(f"Goal:\n{st.goal}\n\nWrite a short plan and delegate the first tasks now."))
-        nudges = 0
+        history = self.s.load_history() or [
+            _user(f"Goal:\n{st.goal}\n\nWrite a short plan and delegate the first tasks now.")]
         try:
-            while st.turns < st.config.max_turns:
-                history = self._maybe_compact(history)
-                reply, secs = self._think(history, st.turns + 1)
-                st.turns += 1
-                history.append(reply.content)
-                self.s.event("model", model=reply.model, secs=secs, thoughts=reply.thoughts,
-                             text=reply.text, calls=reply.calls, usage=reply.usage)
-
-                if not reply.calls:
-                    nudges += 1
-                    if nudges > MAX_NUDGES:
-                        raise Pause(reply.text or "The orchestrator stopped without calling a tool.")
-                    history.append(_user("No tool was called. Continue using tools, ask_user if blocked, "
-                                         "or call finish if the goal is complete."))
-                    self._checkpoint(history)
-                    continue
-                nudges = 0
-
-                responses, stop = [], None
-                self.tools.deferred = True  # delegate calls only create; start them together below
-                try:
-                    for call in reply.calls:
-                        result, stop = self._run_tool(call, stop)
-                        resp = {"name": call["name"], "response": result}
-                        if call.get("id"):
-                            resp["id"] = call["id"]
-                        responses.append({"functionResponse": resp})
-                finally:
-                    self._end_turn()
-                history.append({"role": "user", "parts": responses})
-                self._checkpoint(history)
-
-                if isinstance(stop, Finish):
-                    self._finish(stop)
-                    break
-                if isinstance(stop, Pause):
-                    raise stop
-            else:
-                st.status = "stopped"
-                hint = f"turn budget exhausted; continue with: swarm run {st.id} --more 20"
+            hint = self._loop(history)
         except Pause as p:
             st.status = "waiting_for_user"
             st.pending_question = p.question
@@ -114,7 +76,45 @@ class Orchestrator:
                          live=[f"{r['kind']}/{r['name']}" for r in st.resources])
         return st.status
 
-    def _think(self, history, turn):
+    def send(self, message: str):
+        history = self.s.load_history()
+        if history and history[-1].get("role") == "user":
+            history[-1]["parts"].append({"text": f"User message: {message}"})
+        else:
+            history.append(_user(f"User message: {message}"))
+        if self.s.state.status in ("finished", "failed"):
+            self.s.state.status = "active"
+        self.s.event("user_message", text=message)
+        self._checkpoint(history)
+
+    # ---- the loop --------------------------------------------------------
+    def _loop(self, history: list[dict]) -> str | None:
+        """Run turns until finish, a pause, or the turn budget. Returns a hint for the user, if any."""
+        st = self.s.state
+        nudges = 0
+        while st.turns < st.config.max_turns:
+            self._maybe_compact(history)
+            reply = self._think(history)
+            if not reply.calls:
+                nudges += 1
+                if nudges > MAX_NUDGES:
+                    raise Pause(reply.text or "The orchestrator stopped without calling a tool.")
+                history.append(_user(NUDGE))
+                self._checkpoint(history)
+                continue
+            nudges = 0
+            stop = self._act(reply.calls, history)
+            if isinstance(stop, Finish):
+                self._finish(stop)
+                return None
+            if isinstance(stop, Pause):
+                raise stop
+        st.status = "stopped"
+        return f"turn budget exhausted; continue with: swarm run {st.id} --more 20"
+
+    def _think(self, history: list[dict]) -> Reply:
+        """One model turn, appended to history."""
+        turn = self.s.state.turns + 1
         system = build_system_prompt(self.s, self.tools.skills)
         t0 = time.time()
         with self.spin(f"turn {turn}: thinking") as sp:
@@ -122,7 +122,28 @@ class Orchestrator:
                 system, history, DECLARATIONS,
                 on_model=lambda m: sp.update(f"turn {turn}: {m} thinking"),
                 on_retry=lambda m, err, action: self.s.event("llm_retry", model=m, error=err, action=action))
-        return reply, round(time.time() - t0, 1)
+        self.s.state.turns = turn
+        history.append(reply.content)
+        self.s.event("model", model=reply.model, secs=round(time.time() - t0, 1), thoughts=reply.thoughts,
+                     text=reply.text, calls=reply.calls, usage=reply.usage)
+        return reply
+
+    def _act(self, calls: list[dict], history: list[dict]) -> Finish | Pause | None:
+        """Run a turn's tool calls and append their responses. Returns the first Finish/Pause raised."""
+        responses, stop = [], None
+        self.tools.deferred = True  # delegate calls only create; start them together below
+        try:
+            for call in calls:
+                result, stop = self._run_tool(call, stop)
+                resp = {"name": call["name"], "response": result}
+                if call.get("id"):
+                    resp["id"] = call["id"]
+                responses.append({"functionResponse": resp})
+        finally:
+            self._end_turn()
+        history.append({"role": "user", "parts": responses})
+        self._checkpoint(history)
+        return stop
 
     def _run_tool(self, call, stop):
         name, args = call["name"], call.get("args", {}) or {}
@@ -148,17 +169,7 @@ class Orchestrator:
         with self.spin(f"starting {n} task{'s' if n > 1 else ''}"):
             self.tools.end_turn()
 
-    def send(self, message: str):
-        history = self.s.load_history()
-        if history and history[-1].get("role") == "user":
-            history[-1]["parts"].append({"text": f"User message: {message}"})
-        else:
-            history.append(_user(f"User message: {message}"))
-        if self.s.state.status in ("finished", "failed"):
-            self.s.state.status = "active"
-        self.s.event("user_message", text=message)
-        self._checkpoint(history)
-
+    # ---- persistence -----------------------------------------------------
     def _finish(self, f: Finish):
         st = self.s.state
         st.status = "finished" if f.status in ("success", "partial") else "failed"
@@ -171,9 +182,10 @@ class Orchestrator:
         self.s.save_history(history)
         self.s.save()
 
-    def _maybe_compact(self, history: list[dict]) -> list[dict]:
+    def _maybe_compact(self, history: list[dict]):
+        """Replace history, in place, with a model-written summary once it grows too large."""
         if len(json.dumps(history)) < COMPACT_CHARS:
-            return history
+            return
         n = len(list(self.s.root.glob("history.*.json"))) + 1
         (self.s.root / f"history.{n}.json").write_text(json.dumps(history))
         probe = [dict(c) for c in history]
@@ -185,8 +197,8 @@ class Orchestrator:
         with self.spin("compacting history"):
             reply = self.llm.generate(system, probe, DECLARATIONS, tool_mode="NONE")
         self.s.event("compacted", archive=f"history.{n}.json", summary=reply.text)
-        return [_user(f"Goal:\n{self.s.state.goal}\n\nProgress so far (history was compacted):\n"
-                      f"{reply.text}\n\nContinue from here.")]
+        history[:] = [_user(f"Goal:\n{self.s.state.goal}\n\nProgress so far (history was compacted):\n"
+                            f"{reply.text}\n\nContinue from here.")]
 
 
 def _user(text: str) -> dict:

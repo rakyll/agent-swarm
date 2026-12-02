@@ -10,6 +10,7 @@ from dataclasses import dataclass
 AX_BIN = os.environ.get("AX_BIN", "ax")
 AX_HOME = os.path.expanduser(os.environ.get("AX_HOME", "~/ax"))
 
+API_VERSION = "ax.io/v1alpha1"
 KINDS = ("task", "workspace", "gateway", "model", "agent")
 PLURAL = {k: k + "s" for k in KINDS}
 

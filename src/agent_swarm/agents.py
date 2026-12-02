@@ -15,6 +15,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from .ax import API_VERSION
+
 # python:3.12-slim, as pinned by ~/ax/hack/hero-demo/task-custom.yaml: the smallest
 # digest-pinned image in ~/ax that runs task_agent.py. For the Antigravity agent use
 # ghcr.io/agentexecutor/agy-cli@sha256:0d459fee234a47ab9cc56996b65711097e4ac1b18641ec252fdd960aacb74ef6
@@ -78,13 +80,16 @@ def profile(image: str, cpu: str, memory: str) -> dict:
     return {"image": image, "resources": {"limits": {"cpu": str(cpu), "memory": str(memory)}}}
 
 
+def _resource(kind: str, name: str, atespace: str, spec: dict) -> dict:
+    return {"apiVersion": API_VERSION, "kind": kind, "metadata": {"name": name, "atespace": atespace}, "spec": spec}
+
+
 def gateway_manifest(name: str, atespace: str, credential_uri: str, egress: list[str]) -> dict:
     rules = [{"https": {"hostnames": [GEMINI_HOST], "effects": {"replaceHeaders": [
         {"header": "x-goog-api-key", "credentialUri": credential_uri}]}}}]
     if egress:
         rules.append({"https": {"hostnames": egress}})
-    return {"apiVersion": "ax.io/v1alpha1", "kind": "Gateway",
-            "metadata": {"name": name, "atespace": atespace}, "spec": {"egress": rules}}
+    return _resource("Gateway", name, atespace, {"egress": rules})
 
 
 def workspace_manifest(name: str, atespace: str, prof: dict, gateway: str | None,
@@ -101,8 +106,7 @@ def workspace_manifest(name: str, atespace: str, prof: dict, gateway: str | None
     spec = {"profile": prof}
     if setup:
         spec["setup"] = setup
-    return {"apiVersion": "ax.io/v1alpha1", "kind": "Workspace",
-            "metadata": {"name": name, "atespace": atespace}, "spec": spec}
+    return _resource("Workspace", name, atespace, spec)
 
 
 def task_manifest(name: str, atespace: str, goal: str, *, prof: dict | None, workspace: str | None,
@@ -124,8 +128,7 @@ def task_manifest(name: str, atespace: str, goal: str, *, prof: dict | None, wor
     if config:
         spec["config"] = config
     spec["commands"] = wrapper(command)
-    return {"apiVersion": "ax.io/v1alpha1", "kind": "Task",
-            "metadata": {"name": name, "atespace": atespace}, "spec": spec}
+    return _resource("Task", name, atespace, spec)
 
 
 def parse_collect(out: str) -> tuple[str, str]:

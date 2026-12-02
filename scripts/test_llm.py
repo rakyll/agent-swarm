@@ -6,7 +6,8 @@
 import os
 
 from agent_swarm import llm
-from agent_swarm.tools import DECLARATIONS
+from agent_swarm.llm import anthropic, gemini
+from agent_swarm.tool_specs import DECLARATIONS
 
 os.environ.setdefault("ANTHROPIC_API_KEY", "test")
 
@@ -22,7 +23,7 @@ history = [
 ]
 
 # Gemini turn -> Claude: thoughts dropped, positional ids paired in order.
-msgs = llm._to_anthropic(history, "claude-opus-5-5")
+msgs = anthropic.to_messages(history, "claude-opus-5-5")
 assert [m["role"] for m in msgs] == ["user", "assistant", "user"], msgs
 uses = [b for b in msgs[1]["content"] if b["type"] == "tool_use"]
 results = msgs[2]["content"]
@@ -60,9 +61,9 @@ assert sent["messages"][-2]["content"][0] == {"type": "thinking", "thinking": "h
 assert sent["messages"][-1]["content"][0]["tool_use_id"] == "toolu_1"
 
 # Claude turn -> Gemini: thinking dropped, signature bypass on the call.
-g = llm._for_model(reply.content, "gemini-4-hydrogen")
+g = gemini.for_model(reply.content, "gemini-4-hydrogen")
 assert g["parts"] == [{"functionCall": {"id": "toolu_1", "name": "wait", "args": {"seconds": 5}},
-                       "thoughtSignature": llm.SKIP_SIGNATURE}], g
+                       "thoughtSignature": gemini.SKIP_SIGNATURE}], g
 
 # A model with no key is skipped.
 os.environ.pop("GEMINI_API_KEY", None)

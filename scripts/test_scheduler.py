@@ -12,28 +12,29 @@ os.environ.update(AX_BIN=str(Path(__file__).with_name("fake_ax.py")), FAKE_AX_ST
                   FAKE_AX_RUN_SECS="0", FAKE_AX_CAPACITY="1", FAKE_AX_FAIL="bad", SWARM_SESSIONS_DIR=f"{tmp}/sessions")
 
 from agent_swarm import tools  # noqa: E402
+from agent_swarm.scheduler import PENDING, describe_task  # noqa: E402
 from agent_swarm.ax import AX  # noqa: E402
 from agent_swarm.session import Config, Session  # noqa: E402
 
 tools.WAIT_POLL_S = 0.2
 s = Session.create("test the scheduler", Config())
 tb = tools.Toolbox(s, AX("default"))
-d, n = s.state.delegated, tb._named
+d, n = s.state.delegated, tb.res.named
 kinds = lambda: [e["kind"] for e in map(__import__("json").loads, (s.root / "events.jsonl").read_text().splitlines())]
 
 # Bad input is rejected without creating anything.
-assert "error" in tb.t_delegate("x", "goal", after=["nope"]), d
+assert "error" in tb.call("delegate", {"name": "x", "goal": "goal", "after": ["nope"]}), d
 assert not d
 
 # The cluster has room for one task: a starts, c queues behind it, b waits for a.
 print(tb.t_delegate("a", "produce the list"))
 print(tb.t_delegate("b", "use the list", after=["a"]))
 print(tb.t_delegate("c", "independent work"))
-assert "error" in tb.t_delegate("a", "again")
+assert "error" in tb.call("delegate", {"name": "a", "goal": "again"})
 assert [d[n(x)]["status"] for x in "abc"] == ["running", "waiting", "queued"], d
-assert "cluster full" in tools.describe_task(d, n("c"), 10)
-assert f"waiting for {n('a')}" == tools.describe_task(d, n("b"), 10)
-assert "error" in tb.t_resume_task("b")
+assert "cluster full" in describe_task(d, n("c"), 10)
+assert f"waiting for {n('a')}" == describe_task(d, n("b"), 10)
+assert "error" in tb.call("resume_task", {"name": "b"})
 assert "queued" in kinds()
 
 # Collecting a frees the slot and releases b with a's answer in its brief; c is still backing off.
@@ -62,7 +63,7 @@ print(out)
 assert "returned early" in out, out
 assert d[n("bad")]["status"] == "done:1", d[n("bad")]
 assert [d[n(x)]["status"] for x in "de"] == ["skipped", "skipped"], d
-assert tools.describe_task(d, n("e"), 10) == f"skipped: upstream {n('d')} did not succeed"
+assert describe_task(d, n("e"), 10) == f"skipped: upstream {n('d')} did not succeed"
 
 # Cancelling a waiting task skips its dependents and leaves its input running.
 tb.t_delegate("f", "long job")
@@ -81,8 +82,8 @@ assert [d[n(x)]["status"] for x in ("p1", "p2", "p3")] == ["running"] * 3, d
 assert not tb.deferred
 
 # Wait collects everything still running, then there is nothing left to wait for.
-while any(r["status"] in tools.PENDING for r in d.values()):
+while any(r["status"] in PENDING for r in d.values()):
     tb.t_wait(30, "drain")
 assert "nothing to wait for" in tb.t_wait(30, "idle")
-print("\n" + tb._delegated_table())
+print("\n" + tb.tasks.table())
 print("ok")

@@ -11,10 +11,12 @@ import time
 from .ax import AX
 from .llm import DEFAULT_MODELS
 from .orchestrator import Orchestrator
+from .scheduler import describe_task
 from .session import Config, Session
 from .skills import SkillStore, promote
-from .tools import describe_task
 from .ui import Renderer
+
+CLEANUP_ORDER = ["task", "agent", "workspace", "gateway", "model"]  # dependents before what they use
 
 
 def main(argv: list[str] | None = None):
@@ -44,39 +46,48 @@ def main(argv: list[str] | None = None):
     n.add_argument("--credential-uri", default="", help="Gemini key for the session's Gateway, "
                    "ate-secret://k8s.io/default/<namespace>/<secret>/<key> (default: $SWARM_GEMINI_CREDENTIAL_URI)")
 
+    n.set_defaults(func=cmd_new)
+
     r = sub.add_parser("run", help="run or resume a session")
     r.add_argument("id")
     r.add_argument("--more", type=int, help="grant N more turns beyond what has been used")
+    r.set_defaults(func=cmd_run)
 
     s = sub.add_parser("send", help="send a message / answer to a session, then resume it")
     s.add_argument("id")
     s.add_argument("message")
     s.add_argument("--no-run", action="store_true")
     s.add_argument("--more", type=int)
+    s.set_defaults(func=cmd_send)
 
     st = sub.add_parser("status", help="list sessions, or show one")
     st.add_argument("id", nargs="?")
+    st.set_defaults(func=cmd_status)
 
     lg = sub.add_parser("log", help="replay a session's events (same view as a live run)")
     lg.add_argument("id")
     lg.add_argument("-n", type=int, help="only the last N events")
     lg.add_argument("-f", "--follow", action="store_true", help="keep following new events (watch a running session)")
     lg.add_argument("--raw", action="store_true", help="print raw JSON events")
+    lg.set_defaults(func=cmd_log)
 
     sk = sub.add_parser("skills", help="list skills visible to a session")
     sk.add_argument("id")
+    sk.set_defaults(func=cmd_skills)
 
     ps = sub.add_parser("promote-skill", help="copy a session skill into ./skills for all future sessions")
     ps.add_argument("id")
     ps.add_argument("name")
+    ps.set_defaults(func=cmd_promote_skill)
 
     c = sub.add_parser("cleanup", help="delete every AX resource the session created")
     c.add_argument("id")
     c.add_argument("-y", "--yes", action="store_true")
+    c.set_defaults(func=cmd_cleanup)
 
     a = p.parse_args(argv)
     a.ui = Renderer(verbose=2 if a.verbose else 0 if a.quiet else 1)
-    return globals()[f"cmd_{a.cmd.replace('-', '_')}"](a)
+    return a.func(a)
 
 
 def cmd_new(a):
@@ -92,10 +103,6 @@ def cmd_new(a):
     a.ui.write(a.ui.st.dim(f"  id     {s.state.id}"))
     if not a.no_run:
         Orchestrator(s, a.ui).run()
-
-
-def _split(csv: str) -> list[str]:
-    return [m.strip() for m in csv.split(",") if m.strip()]
 
 
 def cmd_run(a):
@@ -178,8 +185,7 @@ def cmd_promote_skill(a):
 
 def cmd_cleanup(a):
     s = Session.load(a.id)
-    order = ["task", "agent", "workspace", "gateway", "model"]
-    res = sorted(s.state.resources, key=lambda r: order.index(r["kind"]) if r["kind"] in order else 99)
+    res = sorted(s.state.resources, key=lambda r: CLEANUP_ORDER.index(r["kind"]) if r["kind"] in CLEANUP_ORDER else 99)
     if not res:
         print("nothing to clean up")
         return
@@ -194,6 +200,10 @@ def cmd_cleanup(a):
         if out.ok or "not found" in out.out.lower():
             s.disown(r["kind"], r["name"], r["atespace"])
     s.event("cleanup", remaining=s.state.resources)
+
+
+def _split(csv: str) -> list[str]:
+    return [m.strip() for m in csv.split(",") if m.strip()]
 
 
 if __name__ == "__main__":

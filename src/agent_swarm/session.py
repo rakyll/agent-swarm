@@ -145,6 +145,13 @@ class Session:
         p.write_text(text)
         return p
 
+    def save_task_output(self, task: str, text: str) -> Path:
+        """The final answer of a delegated task: outputs/tasks/<task>.md."""
+        p = self.root / "outputs" / "tasks" / f"{task}.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
     # ---- notes -----------------------------------------------------------
     @property
     def notes(self) -> str:
@@ -155,22 +162,26 @@ class Session:
 
     # ---- resource ownership ---------------------------------------------
     def own(self, kind: str, name: str, atespace: str):
-        rec = {"kind": kind.lower(), "name": name, "atespace": atespace}
+        rec = _ref(kind, name, atespace)
         if rec not in self.state.resources:
             self.state.resources.append(rec)
             self.save()
 
     def disown(self, kind: str, name: str, atespace: str):
-        rec = {"kind": kind.lower(), "name": name, "atespace": atespace}
+        rec = _ref(kind, name, atespace)
         if rec in self.state.resources:
             self.state.resources.remove(rec)
             self.save()
 
     def owns(self, kind: str, name: str, atespace: str) -> bool:
-        return {"kind": kind.lower(), "name": name, "atespace": atespace} in self.state.resources
+        return _ref(kind, name, atespace) in self.state.resources
 
     def owned(self, kind: str) -> list[dict]:
         return [r for r in self.state.resources if r["kind"] == kind.lower()]
+
+
+def _ref(kind: str, name: str, atespace: str) -> dict:
+    return {"kind": kind.lower(), "name": name, "atespace": atespace}
 
 
 def _slug(s: str) -> str:
