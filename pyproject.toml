@@ -1,0 +1,16 @@
+[project]
+name = "agent-swarm"
+version = "0.1.0"
+description = "Gemini-driven job orchestrator on top of AX"
+authors = [
+    { name = "Jaana Dogan", email = "jbd@google.com" }
+]
+requires-python = ">=3.12"
+dependencies = []  # stdlib only; PyYAML is used when available
+
+[project.scripts]
+swarm = "agent_swarm:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

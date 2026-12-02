@@ -1,0 +1,477 @@
+"""Tools the Gemini orchestrator can call, and their implementations."""
+
+from __future__ import annotations
+
+import difflib
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+from . import agents
+from .ax import AX, KINDS
+from .session import Session
+from .skills import SkillStore
+
+try:
+    import yaml
+except ImportError:  # manifests are applied as-is without PyYAML
+    yaml = None
+
+MAX_RESULT_CHARS = 12_000
+MAX_DOC_CHARS = 60_000  # skills are reference material; allow more
+MAX_WAIT_S = 900
+WAIT_POLL_S = 15  # wait() checks task states this often and returns early on a change
+NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+LIVE_STATES = ("running", "resuming")
+SESSION_LABEL = "swarm.session"
+
+
+class _Null:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+
+class Finish(Exception):
+    def __init__(self, status: str, summary: str):
+        self.status, self.summary = status, summary
+
+
+class Pause(Exception):
+    def __init__(self, question: str):
+        self.question = question
+
+
+def _dump(obj: dict) -> str:
+    # JSON is valid YAML, so manifests still apply without PyYAML.
+    return yaml.dump(obj, Dumper=_Dumper, sort_keys=False) if yaml else json.dumps(obj, indent=1)
+
+
+if yaml:
+    class _Dumper(yaml.SafeDumper):
+        pass
+
+    # Multi-line strings (scripts, goals) as readable `|` blocks.
+    _Dumper.add_representer(str, lambda d, s: d.represent_scalar(
+        "tag:yaml.org,2002:str", s, style="|" if "\n" in s else None))
+
+
+def _tail(text: str, n: int) -> str:
+    return text if len(text) <= n else f"[… {len(text) - n} earlier chars]\n" + text[-n:]
+
+
+def _s(desc, **kw):
+    return {"type": "string", "description": desc, **kw}
+
+
+def _i(desc):
+    return {"type": "integer", "description": desc}
+
+
+
+DECLARATIONS = [
+    {"name": "delegate",
+     "description": ("Hand a unit of work to an agent running in its own AX Task, and start it. This is how work "
+                     "gets done: the agent (Gemini, with a shell and the workspace) reads `goal` and works on it "
+                     "autonomously, then writes its answer to $AX_OUTPUT_FILE. Creates and resumes the Task in one "
+                     "call (network via the session's agent Gateway, created on first use). Write the goal as a "
+                     "complete, self-contained brief: context, exact deliverable, where to put files, and what to "
+                     "write as the final answer. Call it several times in one turn to fan out. Collect results "
+                     "with wait / task_results."),
+     "parameters": {"type": "object", "properties": {
+         "name": _s("Short task name, e.g. 'survey-auth'; the session prefix is added if missing."),
+         "goal": _s("The brief for the agent."),
+         "workspace": _s("Optional Workspace (from create_workspace) to start from: its repo/files are under "
+                         "/workspace and the task starts from its warm snapshot."),
+         "command": _s("Optional: run this shell command instead of an agent (e.g. a test suite or script); "
+                       "its stdout/stderr become the output."),
+         "image": _s("Optional image, pinned by @sha256 digest; default: the session's agent image (python:3.12-slim)."),
+         "cpu": _s("CPU limit; default 250m. Raise for builds/tests, e.g. '1'."),
+         "memory": _s("Memory limit; default 256Mi. Raise for heavy work, e.g. '2Gi'."),
+         "config_json": _s("Optional JSON object passed to the agent as $AX_CONFIG_FILE.")},
+         "required": ["name", "goal"]}},
+    {"name": "task_results",
+     "description": ("Check delegated tasks: whether each is still running or done (exit code), and the tail of its "
+                     "answer. Finished tasks are suspended to free their slot, and their full answer is saved in "
+                     "the session. Defaults to every delegated task that is not yet collected."),
+     "parameters": {"type": "object", "properties": {
+         "names": {"type": "array", "items": {"type": "string"}, "description": "Task names (optional)."},
+         "tail_chars": _i("How much of each answer to return (default 4000).")}}},
+    {"name": "create_workspace",
+     "description": ("Prepare a Workspace that delegated tasks can start from: clones repos, writes files and runs "
+                     "setup commands once, then snapshots it. Use it when several tasks need the same repo or "
+                     "tooling. Immutable: to change it, create one with a new name."),
+     "parameters": {"type": "object", "properties": {
+         "name": _s("Workspace name; the session prefix is added if missing."),
+         "git_repos": {"type": "array", "items": {"type": "string"}, "description": "HTTPS repo URLs to clone (depth 1)."},
+         "setup_commands": {"type": "array", "items": {"type": "string"}, "description": "Shell commands, run in order."},
+         "files": {"type": "array", "description": "Files to write, relative to the workspace.",
+                   "items": {"type": "object", "properties": {"path": _s("Path."), "content": _s("Content.")},
+                             "required": ["path", "content"]}},
+         "image": _s("Optional image (digest-pinned); default: the session's agent image."),
+         "cpu": _s("Optional CPU limit."), "memory": _s("Optional memory limit.")},
+         "required": ["name"]}},
+    {"name": "resume_task",
+     "description": ("Start a delegated task that was created but not started (live-task limit), or resume a "
+                     "suspended one. Blocks until it is running."),
+     "parameters": {"type": "object", "properties": {"name": _s("Task name.")}, "required": ["name"]}},
+    {"name": "suspend_task",
+     "description": "Checkpoint and pause a running task, e.g. to free a slot or stop work you no longer need.",
+     "parameters": {"type": "object", "properties": {"name": _s("Task name.")}, "required": ["name"]}},
+    {"name": "wait",
+     "description": (f"Sleep until a delegated task finishes (returns early with its answer) or the time is up "
+                     f"(max {MAX_WAIT_S}s). The way to collect results."),
+     "parameters": {"type": "object", "properties": {"seconds": _i("Seconds to wait."), "reason": _s("What you are waiting for.")},
+                    "required": ["seconds", "reason"]}},
+    {"name": "update_notes",
+     "description": ("Replace your scratchpad (plan, task table, decisions, open questions). It is shown to you every "
+                     "turn and survives history compaction, so keep it current and concise."),
+     "parameters": {"type": "object", "properties": {"content": _s("Full new markdown content.")}, "required": ["content"]}},
+    {"name": "create_skill",
+     "description": ("Save a reusable skill (playbook) for this session: e.g. a manifest template that worked, a "
+                     "diagnosis procedure for a failure you hit, a fan-out recipe, verification checklist. Create one "
+                     "when you learn something you would otherwise re-derive. Overwrites a skill with the same name."),
+     "parameters": {"type": "object", "properties": {
+         "name": _s("kebab-case name."), "description": _s("One line: when to use it."),
+         "content": _s("Markdown body: steps, templates, pitfalls.")}, "required": ["name", "description", "content"]}},
+    {"name": "read_skill", "description": "Load a skill's full body by name.",
+     "parameters": {"type": "object", "properties": {"name": _s("Skill name.")}, "required": ["name"]}},
+    {"name": "ask_user", "description": "Ask the human a question when blocked on a decision or missing information (e.g. image digest, secret name).",
+     "parameters": {"type": "object", "properties": {"question": _s("The question.")}, "required": ["question"]}},
+    {"name": "finish",
+     "description": ("End the session with a final report. Before calling it: suspend tasks that are still running, "
+                     "and capture any reusable learning from this session with create_skill."),
+     "parameters": {"type": "object", "properties": {
+         "status": _s("Outcome.", enum=["success", "partial", "failed"]),
+         "summary": _s("Markdown report: what ran, results, where outputs are, follow-ups.")},
+         "required": ["status", "summary"]}},
+]
+
+
+class Toolbox:
+    def __init__(self, session: Session, ax: AX, spinner=None):
+        self.s = session
+        self.ax = ax
+        self.skills = SkillStore(session.root)
+        self.spinner = spinner  # ui.Spinner, or None when not on a TTY
+        self._reflected = False
+        self._last_states: dict[tuple[str, str], str] = {}
+
+    @property
+    def cfg(self):
+        return self.s.state.config
+
+    def call(self, name: str, args: dict) -> dict:
+        fn = getattr(self, f"t_{name}", None)
+        if fn is None:
+            return {"error": f"unknown tool {name}"}
+        try:
+            out = fn(**args)
+        except (Finish, Pause):
+            raise
+        except TypeError as e:
+            return {"error": f"bad arguments: {e}"}
+        except Exception as e:  # report tool failures to the model rather than crash
+            return {"error": f"{type(e).__name__}: {e}"}
+        if isinstance(out, dict):
+            return out
+        limit = MAX_DOC_CHARS if name == "read_skill" else MAX_RESULT_CHARS
+        return {"output": self._clip(name, str(out), limit)}
+
+    def _clip(self, label: str, text: str, limit: int) -> str:
+        if len(text) <= limit:
+            return text
+        p = self.s.save_output(label, text)
+        half = limit // 2
+        return f"{text[:half]}\n... [{len(text) - limit} chars elided; full output in {p}] ...\n{text[-half:]}"
+
+    def _guard(self, kind: str, name: str, atespace: str | None):
+        a = atespace or self.cfg.atespace
+        if not self.cfg.allow_foreign and not self.s.owns(kind, name, a):
+            raise PermissionError(f"{kind} {a}/{name} was not created by this session; refusing to mutate it")
+        return a
+
+    # ---- read ------------------------------------------------------------
+    def _task_states(self) -> dict[tuple[str, str], str]:
+        """(atespace, name) -> STATE column, for tasks this session owns."""
+        states = {}
+        for a in sorted({r["atespace"] for r in self.s.owned("task")}):
+            res = self.ax.list("task", a)
+            rows = [l.split() for l in res.out.splitlines() if l.strip()]
+            if not res.ok or not rows or "NAME" not in rows[0]:
+                continue
+            hdr = rows[0]
+            si = hdr.index("STATE") if "STATE" in hdr else None
+            for row in rows[1:]:
+                if self.s.owns("task", row[0], a):
+                    states[(a, row[0])] = row[si] if si is not None and si < len(row) else "?"
+        self._record_transitions(states)
+        return states
+
+    def _record_transitions(self, states: dict[tuple[str, str], str]):
+        """Emit a task_state event for every owned task whose state changed since we last looked."""
+        owned = {(r["atespace"], r["name"]) for r in self.s.owned("task")}
+        for k in owned | set(self._last_states):
+            new = states.get(k, "gone" if k in self._last_states else None)
+            old = self._last_states.get(k)
+            if new and new != old:
+                self.s.event("task_state", task=k[1], atespace=k[0], old=old, new=new)
+        self._last_states = {k: v for k, v in states.items()}
+
+    def _task_table(self) -> str:
+        if not self.s.owned("task"):
+            return "(no tasks)"
+        states = self._task_states()
+        out = []
+        for r in self.s.owned("task"):
+            out.append(f"- {r['atespace']}/{r['name']}: {states.get((r['atespace'], r['name']), 'unknown/not listed')}")
+        return "\n".join(out)
+
+    # ---- mutate ----------------------------------------------------------
+    def _apply(self, manifest_yaml: str, purpose: str):
+        docs, text = self._prepare_manifest(manifest_yaml)
+        path = self.s.save_manifest(purpose, text)
+        res = self.ax.apply(str(path))
+        if res.ok:
+            for d in docs:
+                self.s.own(d["kind"], d["name"], d["atespace"])
+        self.s.event("apply", manifest=str(path), ok=res.ok, resources=docs)
+        if res.ok and any(d["kind"] == "task" for d in docs):
+            self._task_states()
+        return path, res
+
+    def _prepare_manifest(self, text: str) -> tuple[list[dict], str]:
+        if yaml is None:
+            names = re.findall(r"kind:\s*(\w+)[\s\S]*?name:\s*([\w-]+)", text)
+            return [{"kind": k.lower(), "name": n, "atespace": self.cfg.atespace} for k, n in names], text
+        objs = [o for o in yaml.safe_load_all(text) if o]
+        if not objs:
+            raise ValueError("manifest is empty")
+        docs = []
+        for o in objs:
+            kind = str(o.get("kind", "")).lower()
+            if kind not in KINDS:
+                raise ValueError(f"unsupported kind {o.get('kind')!r}; expected one of {KINDS}")
+            md = o.setdefault("metadata", {})
+            name = md.get("name", "")
+            if not NAME_RE.match(name):
+                raise ValueError(f"{kind} name {name!r} must be a lowercase RFC 1123 label (<=63 chars)")
+            md.setdefault("atespace", self.cfg.atespace)
+            md.setdefault("labels", {})[SESSION_LABEL] = self.s.state.id
+            o.setdefault("apiVersion", "ax.io/v1alpha1")
+            if kind == "task":
+                spec = o.setdefault("spec", {})
+                spec["sessionId"] = self.s.state.id
+                if self.cfg.debug_tasks:
+                    spec.setdefault("debug", True)
+                img = (spec.get("profile") or {}).get("image")
+                if img and "@sha256:" not in img:
+                    raise ValueError(f"task {name}: image {img!r} must be pinned by digest (…@sha256:…)")
+            docs.append({"kind": kind, "name": name, "atespace": md["atespace"]})
+        return docs, yaml.dump_all(objs, Dumper=_Dumper, sort_keys=False)
+
+    def t_resume_task(self, name, atespace=None, timeout_s=600):
+        name = self._task_name(name, atespace)
+        a = self._guard("task", name, atespace)
+        if err := self._at_capacity(a, name):
+            return {"error": err}
+        res = self.ax.resume(name, a, timeout=min(int(timeout_s), 1800))
+        self._task_states()  # surface the transition
+        rec = self.s.state.delegated.get(name)
+        if res.ok and rec and rec["status"] in ("created", "failed-to-start"):
+            rec["status"] = "running"
+            self.s.save()
+            self.s.event("delegated", task=name, goal=rec["goal"])
+        return res.render()
+
+    def _task_name(self, name: str, atespace=None) -> str:
+        """Accept a task name with or without the session prefix."""
+        a = atespace or self.cfg.atespace
+        return name if self.s.owns("task", name, a) or not self.s.owns("task", self._named(name), a) \
+            else self._named(name)
+
+    def _at_capacity(self, atespace: str, name: str) -> str | None:
+        live = [k for k, v in self._task_states().items() if v.lower().removeprefix("task_state_") in LIVE_STATES]
+        if (atespace, name) not in live and len(live) >= self.cfg.max_live_tasks:
+            return (f"live-task limit reached ({len(live)}/{self.cfg.max_live_tasks}): "
+                    f"{', '.join(n for _, n in live)}. Wait for tasks to finish (finished "
+                    f"ones are suspended for you), or suspend_task some.")
+        return None
+
+    # ---- delegation ------------------------------------------------------
+    def _named(self, name: str) -> str:
+        name = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")
+        p = self.s.name_prefix
+        return (name if name.startswith(p + "-") else f"{p}-{name}")[:63].rstrip("-")
+
+    def _profile(self, image, cpu, memory) -> dict:
+        return agents.profile(image or self.cfg.agent_image or agents.DEFAULT_AGENT_IMAGE,
+                              cpu or agents.DEFAULT_AGENT_CPU, memory or agents.DEFAULT_AGENT_MEMORY)
+
+    def _agent_gateway(self) -> str:
+        """The Gateway agent tasks bind: the configured one, or the session's own (created once)."""
+        if self.cfg.agent_gateway or agents.DEFAULT_GATEWAY:
+            return self.cfg.agent_gateway or agents.DEFAULT_GATEWAY
+        name = f"{self.s.name_prefix}-agents-gw"
+        if not self.s.owns("gateway", name, self.cfg.atespace):
+            m = agents.gateway_manifest(name, self.cfg.atespace,
+                                        self.cfg.credential_uri or agents.DEFAULT_CREDENTIAL_URI, agents.DEFAULT_EGRESS)
+            _, res = self._apply(_dump(m), "agent gateway")
+            if not res.ok:
+                raise RuntimeError("could not create the agent Gateway:\n" + res.render())
+        return name
+
+    def t_create_workspace(self, name, git_repos=None, setup_commands=None, files=None, image=None, cpu=None,
+                           memory=None):
+        name = self._named(name)
+        m = agents.workspace_manifest(
+            name, self.cfg.atespace, self._profile(image, cpu, memory),
+            self._agent_gateway() if (git_repos or setup_commands) else None,
+            [{"repo": r, "depth": 1} for r in git_repos or []], files, setup_commands)
+        path, res = self._apply(_dump(m), f"workspace {name}")
+        return f"workspace {name}: {'created' if res.ok else 'FAILED'}\n" + res.render()
+
+    def t_delegate(self, name, goal, workspace=None, command=None, image=None, cpu=None, memory=None,
+                   config_json=None):
+        name, a = self._named(name), self.cfg.atespace
+        if workspace and not self.s.owns("workspace", workspace, a) and self.s.owns("workspace", self._named(workspace), a):
+            workspace = self._named(workspace)
+        config = json.loads(config_json) if config_json else None
+        # Bound to a Workspace without overrides, the task inherits its profile and starts warm.
+        prof = None if workspace and not (image or cpu or memory) else self._profile(image, cpu, memory)
+        m = agents.task_manifest(name, a, goal, prof=prof, workspace=workspace, gateway=self._agent_gateway(),
+                                 command=command, config=config)
+        path, res = self._apply(_dump(m), f"task {name}")
+        if not res.ok:
+            return {"error": f"apply failed for task {name}:\n{res.render()}"}
+        self.s.state.delegated[name] = {"atespace": a, "goal": goal, "status": "created", "output": None}
+        self.s.save()
+        if err := self._at_capacity(a, name):
+            return f"task {name} created but NOT started: {err}\nStart it later with resume_task."
+        res = self.ax.resume(name, a, timeout=600)
+        self._task_states()
+        if not res.ok:
+            self.s.state.delegated[name]["status"] = "failed-to-start"
+            self.s.save()
+            return {"error": f"task {name} created but failed to start:\n{res.render()}"}
+        self.s.state.delegated[name]["status"] = "running"
+        self.s.save()
+        self.s.event("delegated", task=name, goal=goal, workspace=workspace, command=command)
+        return f"task {name} is running (manifest {path}). Collect it with wait / task_results."
+
+    def t_task_results(self, names=None, tail_chars=4000):
+        d = self.s.state.delegated
+        if names:
+            names = [n if n in d else self._named(n) for n in names]
+        else:
+            names = self._running_delegated()
+        if not names:
+            return "no delegated tasks pending. Collected so far:\n" + self._delegated_table()
+        return "\n\n".join(self._collect(n, int(tail_chars)) for n in names)
+
+    def _collect(self, name: str, tail: int) -> str:
+        """Check one delegated task; record, save and free it once done. Returns a report block."""
+        rec = self.s.state.delegated.get(name)
+        if rec is None:
+            return f"## {name}\nnot a delegated task of this session"
+        if rec["status"].startswith("done") and rec.get("output"):
+            return f"## {name}: {rec['status']}\n{_tail(Path(rec['output']).read_text(), tail)}"
+        res = self.ax.ssh(name, agents.COLLECT_CMD % {"tail": 200_000}, rec["atespace"], timeout=60)
+        status, output = agents.parse_collect(res.out) if res.ok else ("unknown", "")
+        if status == "unknown":
+            state = self._task_states().get((rec["atespace"], name), "gone")
+            return f"## {name}: could not read status (task state: {state})\n{_tail(res.out, 1500)}"
+        if status == "running":
+            return f"## {name}: running"
+        rec["status"] = status
+        p = self.s.root / "outputs" / "tasks" / f"{name}.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(output)
+        rec["output"] = str(p)
+        self.s.save()
+        self.s.event("task_done", task=name, status=status, output=str(p), chars=len(output))
+        self.ax.suspend(name, rec["atespace"])  # free the slot; resume it to look around again
+        self._task_states()
+        return f"## {name}: {status} (task suspended; full answer in {p})\n{_tail(output, tail) or '(no output)'}"
+
+    def _running_delegated(self) -> list[str]:
+        return [n for n, v in self.s.state.delegated.items() if v["status"] == "running"]
+
+    def _delegated_table(self) -> str:
+        return "\n".join(f"- {n}: {v['status']}" + (f" -> {v['output']}" if v.get("output") else "")
+                         for n, v in self.s.state.delegated.items()) or "(none)"
+
+    def t_suspend_task(self, name, atespace=None):
+        name = self._task_name(name, atespace)
+        res = self.ax.suspend(name, self._guard("task", name, atespace))
+        self._task_states()
+        return res.render()
+
+    # ---- control ---------------------------------------------------------
+    def t_wait(self, seconds, reason):
+        seconds = max(1, min(int(seconds), MAX_WAIT_S))
+        start = time.time()
+        before = self._task_states() if self.s.owned("task") else {}
+        changed, finished = False, []
+        ctx = self.spinner(f"waiting: {reason}", total=seconds) if self.spinner else _Null()
+        with ctx:
+            while (left := seconds - (time.time() - start)) > 0:
+                time.sleep(min(WAIT_POLL_S, left))
+                # Delegated agents finish while their task stays Running, so look at their status files too.
+                finished = [self._collect(n, 2000) for n in self._running_delegated()]
+                finished = [r for r in finished if not r.endswith(": running")]
+                if finished:
+                    break
+                if before and time.time() - start < seconds and self._task_states() != before:
+                    changed = True
+                    break
+        waited = round(time.time() - start)
+        head = f"waited {waited}s" + (" (returned early: a task changed state)" if changed else "") + \
+               (" (returned early: delegated work finished)" if finished else "")
+        out = f"{head}.\n" + self._task_table()
+        if self.s.state.delegated:
+            out += "\n\nDelegated:\n" + self._delegated_table()
+        if finished:
+            out += "\n\n" + "\n\n".join(finished)
+        return out
+
+    def t_update_notes(self, content):
+        old = self.s.notes
+        self.s.set_notes(content)
+        diff = [l for l in difflib.unified_diff(old.splitlines(), content.splitlines(), lineterm="", n=0)
+                if l[:1] in "+-" and not l.startswith(("+++", "---"))]
+        self.s.event("notes", first=not old.strip(), content=content, diff=diff)
+        return "notes updated"
+
+    def t_create_skill(self, name, description, content):
+        sk = self.skills.write(name, description, content)
+        self.s.event("skill_created", name=sk.name, description=sk.description, path=str(sk.path))
+        return f"skill saved to {sk.path}"
+
+    def t_read_skill(self, name):
+        sk = self.skills.get(name)
+        if not sk:
+            return {"error": f"no skill {name!r}. Available:\n{self.skills.catalog()}"}
+        return f"# {sk.name}\n{sk.description}\n\n{sk.body}"
+
+    def t_ask_user(self, question):
+        self.s.event("ask_user", question=question)
+        if self.cfg.interactive and sys.stdin.isatty():
+            answer = input("  > ").strip()  # the question itself is rendered from the ask_user event
+            self.s.event("user_answer", answer=answer)
+            return f"user answered: {answer}"
+        raise Pause(question)
+
+    def t_finish(self, status, summary):
+        session_skills = [s for s in self.skills.all() if s.scope == "session"]
+        if not session_skills and not self._reflected:
+            self._reflected = True
+            return ("Not finished yet. Reflect once before ending: did this session teach anything reusable "
+                    "(a working manifest template, a failure and its fix, a polling/verification recipe, "
+                    "missing info you had to ask for)? If so, save it with create_skill, then call finish "
+                    "again. If nothing is worth keeping, call finish again now.")
+        raise Finish(status, summary)

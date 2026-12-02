@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run the orchestrator from this checkout without installing anything.
+# Uses the system python3 (PyYAML optional but recommended).
+here="$(cd "$(dirname "$0")" && pwd)"
+PYTHONPATH="$here/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m agent_swarm "$@"
