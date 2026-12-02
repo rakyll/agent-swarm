@@ -63,6 +63,7 @@ class Scheduler:
     def __init__(self, session: Session, resources: Resources):
         self.s = session
         self.res = resources
+        self._freed = 0  # workers freed since the last start round (see _room_freed)
 
     @property
     def delegated(self) -> dict:
@@ -184,10 +185,16 @@ class Scheduler:
         return touched
 
     def _start_ready(self, notes: list[str]) -> bool:
-        """Resume queued tasks (oldest first) in parallel, up to the free slots."""
+        """Resume queued tasks in parallel, oldest first, up to the free slots: those due (never tried,
+        or past their cluster-full backoff), plus one backing-off task per worker freed since the last
+        round that the due ones did not take."""
         d, now = self.delegated, time.time()
+        queued = [n for n, r in d.items() if r["status"] == "queued"]
+        due = {n for n in queued if d[n].get("next_try", 0) <= now}
+        early = set([n for n in queued if n not in due][:max(0, self._freed - len(due))])
+        self._freed = 0
         free = max(0, self.max_live - len(self.running()))
-        ready = [n for n, r in d.items() if r["status"] == "queued" and r.get("next_try", 0) <= now][:free]
+        ready = [n for n in queued if n in due or n in early][:free]
         results = parallel(lambda n: self.res.ax.resume(n, d[n]["atespace"], timeout=START_TIMEOUT_S), ready)
         for name, res in zip(ready, results):
             rec = d[name]
@@ -250,8 +257,14 @@ class Scheduler:
         if finished:
             self.s.save()
             parallel(lambda n: self.res.ax.suspend(n, d[n]["atespace"]), finished)  # free the slots
+            self._room_freed(len(finished))
             self.res.task_states()
         return reports
+
+    def _room_freed(self, n: int = 1):
+        """n workers freed up: the next start round admits up to n cluster-full tasks without waiting
+        out their backoff, oldest first (tasks that are due anyway take those slots first)."""
+        self._freed += n
 
     # ---- manual control --------------------------------------------------
     def resume(self, name: str, atespace: str | None = None, timeout_s: int = START_TIMEOUT_S) -> str:
@@ -287,6 +300,7 @@ class Scheduler:
         res = self.res.ax.suspend(name, self.res.guard("task", name, atespace))
         if res.ok and rec and rec["status"] == "running":
             rec["status"] = "suspended"
+            self._room_freed()
             self.s.save()
         self.res.task_states()
         notes = self.pump()  # a slot may have freed up; tasks waiting on it are skipped

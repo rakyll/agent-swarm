@@ -41,7 +41,8 @@ assert f"waiting for {n('a')}" == describe_task(d, n("b"), 10)
 assert "error" in tb.call("resume_task", {"name": "b"})
 assert "queued" in kinds()
 
-# Collecting a frees the slot and releases b with a's answer in its brief; c is still backing off.
+# Collecting a frees the slot and releases b with a's answer in its brief. c stays queued:
+# b is ahead of it in the queue and there is room for one.
 out = tb.t_task_results()
 print(out)
 assert d[n("a")]["status"] == "done:0", d
@@ -53,8 +54,10 @@ assert "released" in kinds()
 # resume_task on a queued task retries now; still no room while b runs, then it starts.
 tb.t_resume_task("c")
 assert d[n("c")]["status"] == "queued" and d[n("c")]["attempts"] == 2, d[n("c")]
+assert d[n("c")]["next_try"] > __import__("time").time() + 20, d[n("c")]  # backing off (30s)
+
+# Collecting b frees the slot: c's backoff is dropped and it starts right away.
 tb.t_task_results([n("b")])
-print(tb.t_resume_task("c"))
 assert d[n("c")]["status"] == "running", d[n("c")]
 
 # Unlimited capacity from here. A failed input skips the whole chain behind it.
