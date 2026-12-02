@@ -45,6 +45,11 @@
   .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--dim); margin-top: 8px; }
   #detail { font-size: 13px; white-space: pre-wrap; color: var(--ink); max-height: 220px; overflow: auto; }
   .muted { color: var(--dim); }
+  .controls select { font: inherit; }
+  .happening { margin-top: 10px; font-size: 13px; min-height: 22px; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+  .happening .t { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .happening span { display: inline-flex; align-items: center; gap: 6px; }
+  .happening .why { color: var(--dim); }
   h3 { margin: 0 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim); }
 </style>
 </head>
@@ -54,7 +59,8 @@
   <p>Each swarm is a set of AX Tasks the orchestrator delegates, wired with <code>after=[…]</code> and optionally bound to a
     shared Workspace. The harness schedules them, not the model: tasks queue under the live-task limit and the cluster's
     room, retry with backoff (15s, 30s, 60s, 2m) when the cluster is full, start when their inputs succeed, and are
-    skipped when an input fails. The simulations below use those rules.</p>
+    skipped when an input fails. The simulations below use those rules; playback steps from one scheduling event to
+    the next, without waiting out the time in between.</p>
 </header>
 <main>
   <nav id="nav"></nav>
@@ -63,11 +69,15 @@
       <div class="title"><h2 id="name"></h2><p id="blurb"></p></div>
       <div class="controls" id="controls">
         <button id="play">❚❚ pause</button>
-        <label>time <input type="range" id="scrub" min="0" max="1000" value="0" style="width:260px"> <span id="clock"></span></label>
+        <button id="prev" title="previous step (←)">‹ step</button>
+        <button id="next" title="next step (→)">step ›</button>
+        <label>step <input type="range" id="scrub" min="0" max="1" value="0" style="width:200px"> <span id="clock"></span></label>
+        <label>pace <select id="pace"><option value="1400">slow</option><option value="750" selected>normal</option><option value="300">fast</option></select></label>
         <label>cluster room <input type="range" id="cap" min="1" max="12"> <b id="capv"></b></label>
         <label>live-task limit <input type="range" id="live" min="1" max="12"> <b id="livev"></b></label>
       </div>
       <div class="stats" id="stats"></div>
+      <div class="happening" id="happening"></div>
       <svg id="dag"></svg>
       <div class="legend" id="legend"></div>
     </section>
@@ -121,6 +131,44 @@ const PATTERNS = [
     cap: 3, live: 10, tasks: [...Array(10)].map((_, i) => t(`job-${String(i + 1).padStart(2, "0")}`, 60 + ((i * 37) % 80))) },
 ];
 
+// ---- synthetic swarms ------------------------------------------------------
+function mulberry32(a) {                     // small seeded PRNG, so a seed always gives the same swarm
+  return () => { a = a + 0x6D2B79F5 | 0; let x = Math.imul(a ^ a >>> 15, 1 | a);
+                 x = x + Math.imul(x ^ x >>> 7, 61 | x) ^ x; return ((x ^ x >>> 14) >>> 0) / 4294967296; };
+}
+const WORDS = ["fetch", "parse", "clean", "index", "embed", "train", "eval", "lint", "build", "test", "bench", "scan",
+               "docs", "survey", "compare", "profile", "migrate", "translate", "label", "dedupe", "crawl", "review"];
+
+// A random swarm: 2-4 stages, each task after 1-3 earlier ones, some failures (sometimes followed up
+// next turn), sometimes a shared workspace, and a random amount of cluster room.
+function synthetic(seed) {
+  const r = mulberry32(seed), int = (a, b) => a + Math.floor(r() * (b - a + 1)), pick = a => a[Math.floor(r() * a.length)];
+  const used = {}, name = () => { const w = pick(WORDS); used[w] = (used[w] || 0) + 1; return used[w] > 1 ? `${w}-${used[w]}` : w; };
+  const stages = int(2, 4), ws = r() < 0.4 ? "repo-ws" : null, tasks = [], byStage = [];
+  for (let k = 0; k < stages; k++) {
+    const ids = [], earlier = byStage.flat();
+    for (let n = k === 0 ? int(2, 5) : int(1, 4); n > 0; n--) {
+      const o = {};
+      if (k > 0) {
+        const deps = new Set([pick(byStage[k - 1])]);
+        for (let e = 0; e < 2; e++) if (r() < 0.3) deps.add(pick(earlier));
+        o.after = [...deps];
+      }
+      if (ws && k === 0 && r() < 0.7) o.ws = true;
+      if (r() < 0.1) { o.fail = true; o.note = pick(["exit 1", "OOMKilled at 256Mi", "tests failed", "timed out"]); }
+      const x = t(name(), int(40, 200), o);
+      tasks.push(x); ids.push(x.id);
+    }
+    byStage.push(ids);
+  }
+  const failed = tasks.find(x => x.fail);
+  if (failed && r() < 0.5) tasks.push(t(`${failed.id}-retry`, int(60, 160), { followUp: { of: failed.id, delay: 25 }, note: "memory='2Gi'" }));
+  const cap = int(2, 8), workspace = tasks.some(x => x.ws) ? ws : null, fails = tasks.filter(x => x.fail).length;
+  return { key: "synthetic", name: `Synthetic swarm #${seed}`, seed, cap, live: 10, workspace, tasks,
+           blurb: `${tasks.length} tasks in ${stages} stages, cluster room ${cap}` + (workspace ? ", a shared workspace" : "") +
+                  (fails ? `, ${fails} failing` : "") + ". Pick it again for a new one." };
+}
+
 // ---- the scheduler's rules, in seconds -----------------------------------
 function simulate(p, cap, live) {
   const T = p.tasks.map((x, i) => ({ ...x, i, after: x.after || [], hist: [], status: null, attempts: 0, nextTry: 0 }));
@@ -128,7 +176,7 @@ function simulate(p, cap, live) {
   const set = (x, s, at, note = "") => { x.status = s; x.hist.push({ t: at, s, note }); };
   const enter = (x, at) => { x.queuedAt = at; set(x, x.after.length ? "waiting" : "queued", at, "delegated"); };
   for (const x of T) if (!x.followUp) enter(x, 0);
-  let now = 0;
+  let now = 0, freed = 0;
   for (; now < 7200; now++) {
     for (const x of T) {
       const of = x.followUp && by[x.followUp.of];
@@ -138,7 +186,7 @@ function simulate(p, cap, live) {
       if (x.status === "starting" && now >= x.startT + x.cold) set(x, "running", now);
       if (x.status === "running" && now >= x.startT + x.cold + x.dur) {
         x.endT = now; set(x, x.fail ? "done:1" : "done:0", now, x.fail ? (x.note || "exit 1") : "answer collected, task suspended");
-        for (const q of T) if (q.status === "queued") q.nextTry = 0;   // a worker freed up: retry now
+        freed++;                                    // a worker freed up (scheduler._room_freed)
       }
     }
     for (let changed = true; changed;) {         // releases and skips cascade along chains
@@ -150,8 +198,12 @@ function simulate(p, cap, live) {
       }
     }
     let busy = T.filter(x => x.status === "running" || x.status === "starting").length;
-    const ready = T.filter(x => x.status === "queued" && x.nextTry <= now)
-      .sort((a, b) => a.queuedAt - b.queuedAt || a.i - b.i).slice(0, Math.max(0, live - busy));
+    // Due tasks, plus one backing-off task per freed worker that the due ones did not take; oldest first.
+    const queued = T.filter(x => x.status === "queued").sort((a, b) => a.queuedAt - b.queuedAt || a.i - b.i);
+    const due = queued.filter(x => x.nextTry <= now);
+    const early = queued.filter(x => x.nextTry > now).slice(0, Math.max(0, freed - due.length));
+    freed = 0;
+    const ready = queued.filter(x => due.includes(x) || early.includes(x)).slice(0, Math.max(0, live - busy));
     for (const x of ready) {                       // oldest first, in parallel
       x.attempts++;
       if (busy < cap) { busy++; x.startT = now; x.cold = x.ws ? WARM_S : COLD_S; set(x, "starting", now, x.attempts > 1 ? `started after ${x.attempts - 1} retries` : ""); }
@@ -162,6 +214,13 @@ function simulate(p, cap, live) {
     if (!live_ && !coming && now > 0) break;
   }
   return { tasks: T, end: now + 5 };
+}
+
+// Playback steps: every moment something changes, in order.
+function stepTimes(sim) {
+  const ts = new Set([0]);
+  for (const x of sim.tasks) for (const h of x.hist) ts.add(h.t);
+  return [...ts].sort((a, b) => a - b);
 }
 
 const stateAt = (x, time) => { let s = null; for (const h of x.hist) if (h.t <= time) s = h; return s; };
@@ -188,6 +247,7 @@ const $ = id => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
 const el = (tag, attrs = {}, parent) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); parent?.appendChild(e); return e; };
 let cur = null, sim = null, T = 0, playing = true, last = 0, staticMode = false, prefix = "";
+let steps = [0], step = 0, acc = 0;            // playback position: steps[step] is the current time
 
 function drawDag(time) {
   const svg = $("dag"); svg.innerHTML = "";
@@ -304,7 +364,32 @@ const fmt = s => s >= 60 ? `${Math.floor(s / 60)}m${String(Math.round(s % 60)).p
 
 function render() {
   drawDag(T); drawStats(T);
-  if (!staticMode) { drawGantt(T); $("clock").textContent = `${fmt(T)} / ${fmt(sim.end)}`; $("scrub").value = Math.round(T / sim.end * 1000); }
+  if (staticMode) { $("happening").innerHTML = ""; return; }
+  drawGantt(T); drawHappening(T);
+  $("clock").textContent = `${step + 1}/${steps.length} · ${fmt(T)}`;
+  $("scrub").max = steps.length - 1; $("scrub").value = step;
+}
+
+// What changed at this step, one chip per task.
+function drawHappening(time) {
+  const items = [];
+  for (const x of sim.tasks) for (const h of x.hist) if (h.t === time) items.push([x, h]);
+  const what = h => h.retry ? "cluster full" : { "done:0": "done", "done:1": "failed" }[h.s] || h.s;
+  const why = h => h.retry ? `retry in ${h.until - h.t}s` : h.s === "done:0" ? "" : h.note;
+  const color = h => css(h.retry ? "--queued" : COLOR[h.s] || "--skipped");
+  const esc = v => String(v).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  $("happening").innerHTML = `<span class="t">${fmt(time)}</span>` + (items.map(([x, h]) =>
+    `<span><i class="dot" style="background:${color(h)}"></i><b>${esc(x.id)}</b> ${esc(what(h))}` +
+    (why(h) ? ` <span class="why">${esc(why(h))}</span>` : "") + "</span>").join("") || `<span class="why">nothing changes</span>`);
+}
+
+function goto(i) {
+  step = Math.max(0, Math.min(i, steps.length - 1)); T = steps[step]; render();
+  if (step === steps.length - 1 && playing) { playing = false; setPlay(); }
+}
+
+function setPlay() {
+  $("play").textContent = playing ? "❚❚ pause" : step === steps.length - 1 ? "↻ replay" : "▶ play";
 }
 
 function select(p) {
@@ -313,23 +398,21 @@ function select(p) {
   $("name").textContent = p.name; $("blurb").textContent = p.blurb;
   $("cap").value = p.cap; $("live").value = p.live;
   $("controls").style.display = ""; $("ganttCard").style.display = "";
-  rerun(); T = 0; playing = true; $("play").textContent = "❚❚ pause";
+  T = 0; step = 0; acc = 0; playing = true; rerun(); setPlay();
   $("detail").textContent = "Click a task."; $("detail").classList.add("muted");
 }
 
 function rerun() {
   cur.cap = +$("cap").value; cur.live = +$("live").value;
   $("capv").textContent = cur.cap; $("livev").textContent = cur.live;
-  sim = simulate(cur, cur.cap, cur.live); T = Math.min(T, sim.end); drawCalls(); render();
+  sim = simulate(cur, cur.cap, cur.live); steps = stepTimes(sim);
+  step = Math.max(0, steps.findLastIndex(s => s <= T)); T = steps[step];  // stay at about the same moment
+  drawCalls(); render(); setPlay();
 }
 
 function loop(ts) {
-  const dt = (ts - last) / 1000; last = ts;
-  if (playing && !staticMode && sim) {
-    T += dt * sim.end / 14;                     // the whole run in ~14s
-    if (T >= sim.end) { T = sim.end; playing = false; $("play").textContent = "▶ replay"; }
-    render();
-  }
+  const dt = ts - last; last = ts;
+  if (playing && !staticMode && sim && (acc += dt) >= +$("pace").value) { acc = 0; goto(step + 1); }  // jump to the next event
   requestAnimationFrame(loop);
 }
 
@@ -357,6 +440,12 @@ for (const p of PATTERNS) {
   b.dataset.key = p.key; b.innerHTML = `<b>${p.name}</b><span>${p.blurb}</span>`; b.onclick = () => select(p);
   $("nav").appendChild(b);
 }
+const syn = document.createElement("button");
+syn.dataset.key = "synthetic";
+syn.innerHTML = "<b>Synthetic swarm 🎲</b><span>A random swarm from synthetic data; pick it again for a new one.</span>";
+syn.onclick = () => selectSynthetic(Math.floor(Math.random() * 1e6));
+$("nav").appendChild(syn);
+function selectSynthetic(seed) { history.replaceState(null, "", `#seed=${seed}`); select(synthetic(seed)); }
 const lbl = document.createElement("label");
 lbl.className = "load"; lbl.innerHTML = `Open a real session<br><code>sessions/&lt;id&gt;/session.json</code><input type="file" accept=".json">`;
 lbl.querySelector("input").onchange = e => e.target.files[0]?.text().then(loadSession);
@@ -367,10 +456,22 @@ document.body.ondrop = e => { e.preventDefault(); e.dataTransfer.files[0]?.text(
 $("legend").innerHTML = [["--waiting", "waiting on inputs (not created yet)"], ["--queued", "queued (created, Suspended)"], ["--starting", "starting"],
   ["--running", "running"], ["--ok", "done"], ["--fail", "failed"], ["--skipped", "skipped"], ["--ws", "workspace binding"], ["--follow", "follow-up delegated next turn"]]
   .map(([c, l]) => `<span><i class="dot" style="background:var(${c})"></i> ${l}</span>`).join("");
-$("play").onclick = () => { if (T >= sim.end) T = 0; playing = !playing; $("play").textContent = playing ? "❚❚ pause" : "▶ play"; };
-$("scrub").oninput = e => { T = e.target.value / 1000 * sim.end; playing = false; $("play").textContent = "▶ play"; render(); };
+const togglePlay = () => {
+  if (!playing && step === steps.length - 1) goto(0);      // replay from the start
+  playing = !playing; acc = 0; setPlay();
+};
+const stepBy = d => { playing = false; goto(step + d); setPlay(); };
+$("play").onclick = togglePlay;
+$("prev").onclick = () => stepBy(-1); $("next").onclick = () => stepBy(1);
+$("scrub").oninput = e => { playing = false; goto(+e.target.value); setPlay(); };
 $("cap").oninput = rerun; $("live").oninput = rerun;
-select(PATTERNS[1]);
+document.addEventListener("keydown", e => {
+  if (staticMode || e.target.tagName === "SELECT") return;
+  if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); stepBy(e.key === "ArrowRight" ? 1 : -1); }
+  if (e.key === " " && e.target.tagName !== "BUTTON") { e.preventDefault(); togglePlay(); }
+});
+const seed = location.hash.match(/seed=(\d+)/);
+seed ? selectSynthetic(+seed[1]) : select(PATTERNS[1]);
 requestAnimationFrame(ts => { last = ts; loop(ts); });
 </script>
 </body>
