@@ -10,7 +10,7 @@ Layout:
   outputs/        full tool outputs that were truncated in the conversation, and
                   outputs/tasks/<task>.md: the answer of each delegated agent task
   skills/<name>/SKILL.md   skills generated during this session
-  summary.md      final report written by finish()
+  summary.md      final report written by finish(), with the verifier's verdict
 """
 
 from __future__ import annotations
@@ -46,6 +46,10 @@ class Config:
     agent_image: str = ""
     agent_gateway: str = ""      # existing Gateway to bind; empty: the session creates one
     credential_uri: str = ""     # Gemini key for the session's Gateway
+    # Goal verifier: checks success/partial reports against the task answers before finishing.
+    verify: bool = True
+    verifier_models: list[str] = field(default_factory=list)  # empty: the orchestrator's chain
+    max_rejections: int = 2      # after this many failed verifications, finish anyway (flagged)
 
 
 @dataclass
@@ -61,6 +65,8 @@ class State:
     config: Config = field(default_factory=Config)
     # Delegated agent tasks: name -> {atespace, goal, status: running|done:<code>, output}
     delegated: dict = field(default_factory=dict)
+    rejections: int = 0              # finish calls the verifier turned back
+    verdict: dict | None = None      # last verifier verdict: {verdict, reason, gaps, model}
 
 
 class Session:

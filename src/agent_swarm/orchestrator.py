@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import time
 import traceback
+from dataclasses import asdict
 
 from .ax import AX
 from .llm import DEFAULT_MODELS, LLM, LLMError
@@ -15,6 +16,7 @@ from .prompts import COMPACT_INSTRUCTION, build_system_prompt
 from .session import Session
 from .tools import DECLARATIONS, Finish, Pause, Toolbox
 from .ui import Renderer, Spinner
+from .verifier import verify
 
 COMPACT_CHARS = 500_000   # ~125k tokens of history before we summarize
 MAX_NUDGES = 3
@@ -31,6 +33,7 @@ class Orchestrator:
             session.listeners.append(self.ui.render)
         cfg = session.state.config
         self.llm = LLM(cfg.models or DEFAULT_MODELS)
+        self.verifier = LLM(cfg.verifier_models) if cfg.verifier_models else self.llm
         self.tools = Toolbox(session, AX(cfg.atespace, cfg.dry_run), spinner=self.spin if self.spin.enabled else None)
 
     def run(self, extra_turns: int | None = None) -> str:
@@ -131,10 +134,40 @@ class Orchestrator:
                 with self.spin(f"{name} {args.get('name') or args.get('task') or args.get('kind') or ''}".strip()):
                     result = self.tools.call(name, args)
         except (Finish, Pause) as e:
-            stop = stop or e
-            result = {"output": "acknowledged"}
+            rejection = self._verify(e) if isinstance(e, Finish) else None
+            if rejection:
+                result = {"output": rejection}
+            else:
+                stop = stop or e
+                result = {"output": "acknowledged"}
         self.s.event("tool", name=name, args=args, result=result, secs=round(time.time() - t0, 1))
         return result, stop
+
+    def _verify(self, f: Finish) -> str | None:
+        """Check a success/partial report against the evidence. Returns a rejection to send back, or
+        None to let the session finish (on a pass, on verifier errors, or once rejections run out)."""
+        cfg, st = self.s.state.config, self.s.state
+        if not cfg.verify or f.status == "failed":
+            return None
+        with self.spin("verifying the goal") as sp:
+            v = verify(self.verifier, self.s, f.status, f.summary,
+                       on_model=lambda m: sp.update(f"verifying the goal: {m}"))
+        st.verdict = asdict(v)
+        final = v.verdict != "fail" or st.rejections >= cfg.max_rejections
+        self.s.event("verify", **asdict(v), status=f.status, rejections=st.rejections,
+                     max_rejections=cfg.max_rejections, final=final)
+        if final:
+            if v.verdict == "fail" and f.status == "success":
+                f.status = "partial"  # out of rejections: never record an unverified success
+            self.s.save()
+            return None
+        st.rejections += 1
+        self.s.save()
+        gaps = "\n".join(f"- {g}" for g in v.gaps) or "- (none listed)"
+        return (f"Not finished: the goal verifier rejected this report ({st.rejections}/{cfg.max_rejections}).\n"
+                f"Reason: {v.reason}\nGaps:\n{gaps}\n"
+                "Close the gaps (delegate follow-ups that produce the missing evidence), then call finish "
+                "again. If they cannot be closed, call finish with status partial or failed and list them.")
 
     def send(self, message: str):
         history = self.s.load_history()
@@ -144,6 +177,7 @@ class Orchestrator:
             history.append(_user(f"User message: {message}"))
         if self.s.state.status in ("finished", "failed"):
             self.s.state.status = "active"
+            self.s.state.rejections = 0  # new instructions: a fresh verification budget
         self.s.event("user_message", text=message)
         self._checkpoint(history)
 
@@ -151,8 +185,13 @@ class Orchestrator:
         st = self.s.state
         st.status = "finished" if f.status in ("success", "partial") else "failed"
         st.result = f.status
-        (self.s.root / "summary.md").write_text(f"# {st.id}: {f.status}\n\n{f.summary}\n")
-        self.s.event("finish", status=f.status, summary=f.summary)
+        v = st.verdict if st.config.verify and f.status != "failed" else None
+        check = ""
+        if v:
+            gaps = "".join(f"\n- {g}" for g in v["gaps"])
+            check = f"\n\n## Verifier: {v['verdict']} ({v['model'] or 'no model'})\n\n{v['reason']}{gaps}\n"
+        (self.s.root / "summary.md").write_text(f"# {st.id}: {f.status}\n\n{f.summary}\n{check}")
+        self.s.event("finish", status=f.status, summary=f.summary, verdict=v)
         self.s.save()
 
     def _checkpoint(self, history):

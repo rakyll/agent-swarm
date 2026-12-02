@@ -210,6 +210,21 @@ class Renderer:
     def on_llm_error(self, e):
         self.block(e["error"], "  ", self.st.red)
 
+    def on_verify(self, e):
+        model = self.st.dim(f" · {e['model']}") if e.get("model") else ""
+        if e["verdict"] == "pass":
+            self.write(f"    {self.st.green('✔ verified')}{model} {e['reason']}")
+            return
+        if e["verdict"] == "error":
+            self.write(self.st.yellow(f"    ⚠ not verified: {e['reason'][:200]}") + self.st.dim(" (finishing anyway)"))
+            return
+        n = f"{e['rejections'] + 1}/{e['max_rejections']}"
+        what = "finishing as partial" if e["final"] and e["status"] == "success" else \
+               "finishing anyway" if e["final"] else f"rejected {n}, back to work"
+        self.write(f"    {self.st.red('✗ verifier')}{model} {self.st.dim(f'({what})')} {e['reason']}")
+        for g in e.get("gaps", [])[: None if self.v >= 2 else 6]:
+            self.block(g, f"      {self.st.red('·')} ", None, max_lines=None if self.v >= 2 else 3)
+
     def on_finish(self, e):
         ok = e["status"] == "success"
         self.write()

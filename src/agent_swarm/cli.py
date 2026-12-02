@@ -27,6 +27,9 @@ def main(argv: list[str] | None = None):
     n.add_argument("--id", help="session id (default: generated)")
     n.add_argument("-a", "--atespace", default="default")
     n.add_argument("--models", help=f"comma-separated fallback chain (default: {','.join(DEFAULT_MODELS)})")
+    n.add_argument("--verifier-models", help="fallback chain for the goal verifier (default: same as --models); "
+                   "a different provider gives a more independent check")
+    n.add_argument("--no-verify", action="store_true", help="finish without checking the report against task answers")
     n.add_argument("--max-turns", type=int, default=60)
     n.add_argument("--max-live-tasks", type=int, default=10)
     n.add_argument("--dry-run", action="store_true", help="do not execute mutating ax commands")
@@ -35,7 +38,7 @@ def main(argv: list[str] | None = None):
     n.add_argument("--non-interactive", action="store_true", help="pause instead of prompting on ask_user")
     n.add_argument("--no-run", action="store_true", help="create the session without running it")
     n.add_argument("--agent-image", default="", help="digest-pinned image for delegated agent tasks "
-                   "(default: $SWARM_AGENT_IMAGE or the Antigravity starter image)")
+                   "(default: $SWARM_AGENT_IMAGE or python:3.12-slim with the built-in agent)")
     n.add_argument("--agent-gateway", default="", help="existing Gateway for agent tasks (default: the session "
                    "creates one that injects the Gemini key)")
     n.add_argument("--credential-uri", default="", help="Gemini key for the session's Gateway, "
@@ -80,15 +83,20 @@ def cmd_new(a):
     goal = a.goal
     if goal.startswith("@"):
         goal = open(goal[1:]).read()
-    models = [m.strip() for m in (a.models or os.environ.get("SWARM_MODELS", "")).split(",") if m.strip()]
+    models = _split(a.models or os.environ.get("SWARM_MODELS", ""))
     cfg = Config(atespace=a.atespace, models=models or DEFAULT_MODELS, max_turns=a.max_turns,
                  max_live_tasks=a.max_live_tasks, dry_run=a.dry_run, debug_tasks=not a.no_debug_tasks,
                  allow_foreign=a.allow_foreign, interactive=not a.non_interactive,
-                 agent_image=a.agent_image, agent_gateway=a.agent_gateway, credential_uri=a.credential_uri)
+                 agent_image=a.agent_image, agent_gateway=a.agent_gateway, credential_uri=a.credential_uri,
+                 verify=not a.no_verify, verifier_models=_split(a.verifier_models or os.environ.get("SWARM_VERIFIER_MODELS", "")))
     s = Session.create(goal, cfg, a.id, listeners=[a.ui.render])
     a.ui.write(a.ui.st.dim(f"  id     {s.state.id}"))
     if not a.no_run:
         Orchestrator(s, a.ui).run()
+
+
+def _split(csv: str) -> list[str]:
+    return [m.strip() for m in csv.split(",") if m.strip()]
 
 
 def cmd_run(a):
