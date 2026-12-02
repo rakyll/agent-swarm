@@ -18,7 +18,9 @@ another task. Along the way it writes **skills**, short playbooks for the rest o
 
 ## Quick start
 
-You need `python3` 3.10 or later, the `ax` CLI, and a Gemini API key. Nothing else to install.
+You need `python3` 3.12 or later with `grpcio` and `protobuf`, the `ax` CLI, and a Gemini API key.
+swarm talks to the AX control plane (ax-server) over its gRPC API. It finds the server the way
+the `ax` CLI does: `$AX_SERVER`, else the CLI's tunnel for the current kube context.
 
 ```bash
 export GEMINI_API_KEY=...
@@ -121,7 +123,8 @@ Everything for a session is in `./sessions/<id>/`:
 | `SWARM_MODELS` | same as `--models` |
 | `SWARM_AGENT_IMAGE`, `SWARM_AGENT_CPU`, `SWARM_AGENT_MEMORY` | `python:3.12-slim`, `250m`, `256Mi` |
 | `SWARM_GEMINI_CREDENTIAL_URI`, `SWARM_AGENT_GATEWAY` | same as the flags |
-| `AX_BIN` | `ax` |
+| `AX_SERVER` | ax-server address (`host:port`); default: the `ax` tunnel for the current kube context |
+| `AX_BIN` | `ax`, used for `ax ssh` and to start a tunnel |
 
 ## Code layout
 
@@ -138,7 +141,8 @@ Everything for a session is in `./sessions/<id>/`:
 | `resources.py` | the session's AX resources: naming, ownership, apply, task states |
 | `manifests.py` | manifest validation and serialization |
 | `agents.py` | manifest recipes for agent Tasks, Workspaces and Gateways |
-| `ax.py` | thin wrapper over the `ax` CLI |
+| `ax.py`, `axserver.py` | AX control plane gRPC client, and finding ax-server |
+| `axapi/` | generated from the AX protos by `scripts/gen_axapi.sh`; do not edit |
 | `llm/` | model fallback chain (`client.py`) over `gemini.py` and `anthropic.py` |
 | `session.py`, `skills.py` | on-disk session state and skills |
 | `ui.py` | rendering of session events |
@@ -150,13 +154,16 @@ Everything for a session is in `./sessions/<id>/`:
 PYTHONPATH=src python3 scripts/test_llm.py        # Gemini/Claude translation
 PYTHONPATH=src python3 scripts/test_scheduler.py  # queue, capacity retries, dependencies
 
-# A full run against a fake ax CLI (FAKE_AX_CAPACITY=N simulates a cluster with room for N tasks):
-AX_BIN=$PWD/scripts/fake_ax.py FAKE_AX_RUN_SECS=20 ./swarm new --non-interactive "..."
+# A full run against a fake ax-server (FAKE_AX_CAPACITY=N simulates a cluster with room for N tasks):
+FAKE_AX_CAPACITY=2 python3 scripts/fake_ax_server.py 50051 &
+AX_SERVER=127.0.0.1:50051 AX_BIN=$PWD/scripts/fake_ax.py FAKE_AX_RUN_SECS=20 ./swarm new --non-interactive "..."
 ```
 
 ## Limitations
 
-- Results are read over `ax ssh`, so tasks need `spec.debug: true`. This is the default.
+- Results are read over `ax ssh` (the in-task guest service, which the control plane API does
+  not expose), so tasks need `spec.debug: true`. This is the default.
+- After AX API changes, regenerate the stubs with `scripts/gen_axapi.sh`.
 - The built-in agent hasn't completed a task on a real cluster yet. The one live run couldn't
   schedule tasks because the cluster had no capacity.
 - The Haiku and `gemini-4-hydrogen` defaults haven't been called live yet.

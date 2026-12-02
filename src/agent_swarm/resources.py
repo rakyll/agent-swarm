@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from . import agents, manifests
-from .ax import AX, Result
+from .ax import AX, Result, task_state
 from .session import Session
 
 LIVE_STATES = ("running", "resuming")
@@ -45,11 +45,11 @@ class Resources:
 
     # ---- apply -----------------------------------------------------------
     def apply(self, manifest: dict, purpose: str):
-        """Validate, record and apply a manifest; the session owns what it creates. -> (path, Result)."""
+        """Validate, record (manifests/) and apply a manifest; the session owns what it creates. -> (path, Result)."""
         ref = manifests.prepare(manifest, atespace=self.cfg.atespace, session_id=self.s.state.id,
                                 debug_tasks=self.cfg.debug_tasks)
         path = self.s.save_manifest(purpose, manifests.dump(manifest))
-        res = self.ax.apply(str(path))
+        res = self.ax.apply(manifest)
         if res.ok:
             self.s.own(**ref)
         self.s.event("apply", manifest=str(path), ok=res.ok, resources=[ref])
@@ -76,7 +76,8 @@ class Resources:
 
     # ---- task states -----------------------------------------------------
     def task_states(self) -> dict[tuple[str, str], str]:
-        """(atespace, name) -> STATE column, for tasks this session owns. Emits task_state on changes."""
+        """(atespace, name) -> state (Running, Suspended, ...), for tasks this session owns. Emits task_state
+        on changes."""
         states = {}
         for a in sorted({r["atespace"] for r in self.s.owned("task")}):
             states.update(self._list_states(a, self.ax.list("task", a)))
@@ -84,13 +85,10 @@ class Resources:
         return states
 
     def _list_states(self, atespace: str, res: Result) -> dict[tuple[str, str], str]:
-        rows = [l.split() for l in res.out.splitlines() if l.strip()]
-        if not res.ok or not rows or "NAME" not in rows[0]:
+        if not res.ok:
             return {}
-        hdr = rows[0]
-        si = hdr.index("STATE") if "STATE" in hdr else None
-        return {(atespace, row[0]): row[si] if si is not None and si < len(row) else "?"
-                for row in rows[1:] if self.s.owns("task", row[0], atespace)}
+        return {(atespace, t.metadata.name): task_state(t) for t in res.value
+                if self.s.owns("task", t.metadata.name, atespace)}
 
     def _record_transitions(self, states: dict[tuple[str, str], str]):
         """Emit a task_state event for every owned task whose state changed since we last looked."""
@@ -104,7 +102,7 @@ class Resources:
 
     def at_capacity(self, atespace: str, name: str) -> str | None:
         """An error if starting this task would exceed the live-task limit, else None."""
-        live = [k for k, v in self.task_states().items() if v.lower().removeprefix("task_state_") in LIVE_STATES]
+        live = [k for k, v in self.task_states().items() if v.lower() in LIVE_STATES]
         if (atespace, name) not in live and len(live) >= self.cfg.max_live_tasks:
             return (f"live-task limit reached ({len(live)}/{self.cfg.max_live_tasks}): "
                     f"{', '.join(n for _, n in live)}. Wait for tasks to finish (finished "

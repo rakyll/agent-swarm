@@ -20,7 +20,7 @@ from .util import parallel, tail
 
 PENDING = ("waiting", "queued", "running")
 BLOCKED = ("skipped", "cancelled", "failed-to-start")
-CAPACITY_ERRORS = ("ResourceExhausted", "no worker has room")
+CAPACITY_ERRORS = ("RESOURCE_EXHAUSTED", "ResourceExhausted", "no worker has room")
 RETRY_S = (15, 30, 60, 120)  # backoff between start attempts while the cluster is full
 MAX_INPUT_CHARS = 8_000      # of each upstream answer appended to a dependent task's brief
 START_TIMEOUT_S = 600

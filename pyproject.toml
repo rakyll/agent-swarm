@@ -6,7 +6,10 @@ authors = [
     { name = "Jaana Dogan", email = "jbd@google.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []  # stdlib only; PyYAML is used when available
+dependencies = [
+    "grpcio>=1.70",      # the AX control plane API
+    "protobuf>=6.33.5",  # generated src/agent_swarm/axapi needs this runtime or newer
+]  # PyYAML is used when available
 
 [project.scripts]
 swarm = "agent_swarm:main"

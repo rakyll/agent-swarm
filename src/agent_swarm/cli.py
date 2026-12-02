@@ -197,7 +197,7 @@ def cmd_cleanup(a):
     for r in res:
         out = ax.delete(r["kind"], r["name"], r["atespace"])
         print(out.render())
-        if out.ok or "not found" in out.out.lower():
+        if out.ok or out.status == "NOT_FOUND":
             s.disown(r["kind"], r["name"], r["atespace"])
     s.event("cleanup", remaining=s.state.resources)
 

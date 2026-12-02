@@ -1,4 +1,4 @@
-"""Offline checks for the admission queue and `after` dependencies, against scripts/fake_ax.py.
+"""Offline checks for the admission queue and `after` dependencies, against a fake ax-server.
 
     PYTHONPATH=src python3 scripts/test_scheduler.py
 """
@@ -11,6 +11,10 @@ tmp = tempfile.mkdtemp()
 os.environ.update(AX_BIN=str(Path(__file__).with_name("fake_ax.py")), FAKE_AX_STATE=f"{tmp}/ax.json",
                   FAKE_AX_RUN_SECS="0", FAKE_AX_CAPACITY="1", FAKE_AX_FAIL="bad", SWARM_SESSIONS_DIR=f"{tmp}/sessions")
 
+import fake_ax_server  # noqa: E402
+
+server, port = fake_ax_server.serve()
+
 from agent_swarm import tools  # noqa: E402
 from agent_swarm.scheduler import PENDING, describe_task  # noqa: E402
 from agent_swarm.ax import AX  # noqa: E402
@@ -18,7 +22,7 @@ from agent_swarm.session import Config, Session  # noqa: E402
 
 tools.WAIT_POLL_S = 0.2
 s = Session.create("test the scheduler", Config())
-tb = tools.Toolbox(s, AX("default"))
+tb = tools.Toolbox(s, AX("default", server=f"127.0.0.1:{port}"))
 d, n = s.state.delegated, tb.res.named
 kinds = lambda: [e["kind"] for e in map(__import__("json").loads, (s.root / "events.jsonl").read_text().splitlines())]
 
