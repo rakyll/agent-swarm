@@ -24,7 +24,7 @@ the `ax` CLI does: `$AX_SERVER`, else the CLI's tunnel for the current kube cont
 
 ```bash
 export GEMINI_API_KEY=...
-export ANTHROPIC_API_KEY=...   # optional: the orchestrator then runs on Claude Haiku
+export ANTHROPIC_API_KEY=...   # optional: Claude Haiku as a fallback for the orchestrator
 
 # One time: the key that agents in tasks use, injected by a Gateway outside the sandbox.
 kubectl -n ax-system create secret generic swarm-gemini --from-literal=api-key="$GEMINI_API_KEY"
@@ -52,7 +52,7 @@ Common flags for `new`:
 
 | Flag | Default | |
 |---|---|---|
-| `--models` | Haiku 4.5, then Gemini | orchestrator model fallback chain |
+| `--models` | `gemini-4-hydrogen`, then Haiku 4.5, Gemini Flash and Pro | orchestrator model fallback chain |
 | `--thinking` | `low` | orchestrator thinking per turn (`low`, `medium`, `high`); low is fastest |
 | `--max-turns` | 60 | orchestrator turn budget |
 | `--max-live-tasks` | 10 | concurrent task cap |

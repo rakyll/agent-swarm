@@ -12,10 +12,10 @@ from .anthropic import Anthropic, is_claude
 from .base import LLMError, Reply, Retryable, post_json
 from .gemini import Gemini
 
-# The cheapest Claude model first, then Gemini: gemini-4-hydrogen (as in ~/ax/hack/tour.sh)
-# and the latest Flash and Pro. Models without an API key are skipped, so this works with
+# gemini-4-hydrogen first (as in ~/ax/hack/tour.sh), then the cheapest Claude model and the
+# latest Gemini Flash and Pro. Models without an API key are skipped, so this works with
 # either key. Override with SWARM_MODELS=a,b,c or --models.
-DEFAULT_MODELS = ["claude-haiku-4-5-20251001", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-pro-latest"]
+DEFAULT_MODELS = ["gemini-4-hydrogen", "claude-haiku-4-5-20251001", "gemini-3.8-flash", "gemini-pro-latest"]
 
 COOLDOWN_S = 300  # how long to skip a model after it exhausts its retries
 

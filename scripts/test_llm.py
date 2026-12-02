@@ -94,6 +94,6 @@ assert [p["type"] for p in posts] == ["adaptive", "enabled", "enabled"], posts
 posts.clear()
 llm.LLM(["claude-haiku-4-5-20251001"]).generate("sys", history[:1], DECLARATIONS)
 assert posts == [{"type": "enabled", "budget_tokens": 1024}], posts
-assert llm.DEFAULT_MODELS[0] == "claude-haiku-4-5-20251001"
+assert llm.DEFAULT_MODELS[0] == "gemini-4-hydrogen"
 
 print("ok")
