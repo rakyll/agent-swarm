@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 
 from . import agents, manifests
 from .ax import AX, Result, task_state
 from .session import Session
+from .util import parallel
 
 LIVE_STATES = ("running", "resuming")
+CLEANUP_ORDER = ("task", "agent", "workspace", "gateway", "model")  # dependents before what they use
 
 
 class Resources:
@@ -108,3 +111,37 @@ class Resources:
                     f"{', '.join(n for _, n in live)}. Wait for tasks to finish (finished "
                     f"ones are suspended for you), or suspend_task some.")
         return None
+
+    # ---- cleanup ---------------------------------------------------------
+    def owned_in_cleanup_order(self) -> list[dict]:
+        return sorted(self.s.state.resources, key=_cleanup_rank)
+
+    def cleanup(self) -> list[tuple[dict, Result]]:
+        """Delete every resource this session owns, dependents before what they use (tasks, then
+        workspaces, then gateways), in parallel within a kind. A resource that is already gone counts
+        as deleted. Returns (resource, result) pairs and emits a cleanup event."""
+        done: list[tuple[dict, Result]] = []
+        for _, group in itertools.groupby(self.owned_in_cleanup_order(), key=_cleanup_rank):
+            group = list(group)
+            results = parallel(lambda r: self.ax.delete(r["kind"], r["name"], r["atespace"]), group)
+            for r, res in zip(group, results):
+                if _gone(res):
+                    self.s.disown(r["kind"], r["name"], r["atespace"])
+                done.append((r, res))
+        self._last_states = {}
+        self.s.event("cleanup", deleted=[_label(r) for r, res in done if _gone(res)],
+                     failed=[{"resource": _label(r), "error": res.out} for r, res in done if not _gone(res)],
+                     remaining=list(self.s.state.resources))
+        return done
+
+
+def _gone(res: Result) -> bool:
+    return res.ok or res.status == "NOT_FOUND"
+
+
+def _label(r: dict) -> str:
+    return f"{r['kind']}/{r['name']}"
+
+
+def _cleanup_rank(r: dict) -> int:
+    return CLEANUP_ORDER.index(r["kind"]) if r["kind"] in CLEANUP_ORDER else len(CLEANUP_ORDER)

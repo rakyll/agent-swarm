@@ -45,7 +45,7 @@ credentials" in `~/ax/docs/manifests.md`.
 ./swarm send <id> "<message>"       # steer it or answer its question, then resume
 ./swarm run <id> [--more N]         # resume, optionally with N more turns
 ./swarm promote-skill <id> <name>   # share a session skill with future sessions
-./swarm cleanup <id>                # delete the AX resources the session created
+./swarm cleanup <id>                # delete the AX resources a paused/stopped session still owns
 ```
 
 Common flags for `new`:
@@ -79,8 +79,8 @@ Use `-v` for full output or `-q` for decisions only. Run `./swarm new -h` for ev
 - **Scheduling:** the harness schedules tasks, not the model.
   - `delegate` queues a task. It starts when there is a free slot under `--max-live-tasks`
     and the cluster has room. If the cluster is full (`ResourceExhausted`), the task stays
-    queued and the start is retried with backoff (15s up to 2m). Neither of these costs a
-    model turn.
+    queued and the start is retried with backoff (15s up to 2m). When a task finishes or is
+    suspended, queued tasks are retried right away. None of this costs a model turn.
   - `delegate(..., after=[...])` makes a task wait for other tasks. It is created once they
     all succeed, with their answers appended to its brief. If one of them fails, it is skipped.
     This way a whole pipeline can be planned in one turn.
@@ -95,7 +95,9 @@ Use `-v` for full output or `-q` for decisions only. Run `./swarm new -h` for ev
   the two providers can alternate within one session.
 - **Guardrails:**
   - A session only touches resources it created.
-  - Nothing is ever deleted except by `swarm cleanup`.
+  - When a session finishes, the tasks, workspaces and gateways it created are deleted (answers
+    are already saved under `outputs/tasks/`). Paused or stopped sessions keep theirs so they can
+    resume; `swarm cleanup` deletes them. Nothing else is ever deleted.
   - Images must be pinned by digest.
   - Turns and live tasks are capped.
 
@@ -148,11 +150,21 @@ Everything for a session is in `./sessions/<id>/`:
 | `ui.py` | rendering of session events |
 | `task_agent.py` | the built-in agent that runs inside Tasks |
 
+## Visualizing swarms
+
+Open `viz/swarms.html` in a browser (it has no dependencies). It shows the shapes the
+orchestrator can build on AX: fan-out, pipeline, map-reduce, DAG, shared workspace, failure
+cascade, follow-up, and capacity-bound. Each one is simulated with the scheduler's rules. You can
+change the cluster room and live-task limit, scrub the timeline, and click a task to see its
+history. You can also drop a `sessions/<id>/session.json` onto the page to draw a real session's
+task graph.
+
 ## Testing
 
 ```bash
 PYTHONPATH=src python3 scripts/test_llm.py        # Gemini/Claude translation
 PYTHONPATH=src python3 scripts/test_scheduler.py  # queue, capacity retries, dependencies
+node viz/check_sim.js                             # the visualizer's scheduler simulation
 
 # A full run against a fake ax-server (FAKE_AX_CAPACITY=N simulates a cluster with room for N tasks):
 FAKE_AX_CAPACITY=2 python3 scripts/fake_ax_server.py 50051 &

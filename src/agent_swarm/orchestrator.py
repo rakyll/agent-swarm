@@ -177,6 +177,11 @@ class Orchestrator:
         (self.s.root / "summary.md").write_text(f"# {st.id}: {f.status}\n\n{f.summary}\n")
         self.s.event("finish", status=f.status, summary=f.summary)
         self.s.save()
+        # Answers are saved under outputs/, so the session's tasks, workspaces and gateways can go.
+        # Paused or stopped runs keep theirs so they can resume.
+        if st.resources:
+            with self.spin("cleaning up"):
+                self.tools.res.cleanup()
 
     def _checkpoint(self, history):
         self.s.save_history(history)

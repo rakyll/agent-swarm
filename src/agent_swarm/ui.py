@@ -214,6 +214,15 @@ class Renderer:
         self.write(f"    {self.st.magenta('✦ skill')} {self.st.bold(e['name'])}: {e.get('description', '')}")
         self.write(self.st.dim(f"      {e['path']}"))
 
+    def on_cleanup(self, e):
+        if e.get("deleted"):
+            n = len(e["deleted"])
+            self.write(f"  {self.st.green('✓')} cleaned up {n} resource{'s' if n != 1 else ''}" +
+                       self.st.dim(f": {', '.join(e['deleted'])}" if self.v >= 1 else ""))
+        for f in e.get("failed") or []:
+            self.block(f["error"], f"  {self.st.red('✗')} could not delete {f['resource']}: ", self.st.red,
+                       max_lines=None if self.v >= 2 else 3)
+
     def on_llm_retry(self, e):
         self.write(self.st.yellow(f"  ⚠ {e['model']}: {e['error'][:110]}") +
                    self.st.dim(f" ({e['action']})"))

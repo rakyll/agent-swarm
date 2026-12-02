@@ -11,12 +11,11 @@ import time
 from .ax import AX
 from .llm import DEFAULT_MODELS
 from .orchestrator import Orchestrator
+from .resources import Resources
 from .scheduler import describe_task
 from .session import Config, Session
 from .skills import SkillStore, promote
 from .ui import Renderer
-
-CLEANUP_ORDER = ["task", "agent", "workspace", "gateway", "model"]  # dependents before what they use
 
 
 def main(argv: list[str] | None = None):
@@ -80,7 +79,8 @@ def main(argv: list[str] | None = None):
     ps.add_argument("name")
     ps.set_defaults(func=cmd_promote_skill)
 
-    c = sub.add_parser("cleanup", help="delete every AX resource the session created")
+    c = sub.add_parser("cleanup", help="delete every AX resource the session still owns (done automatically "
+                       "when a session finishes)")
     c.add_argument("id")
     c.add_argument("-y", "--yes", action="store_true")
     c.set_defaults(func=cmd_cleanup)
@@ -185,21 +185,17 @@ def cmd_promote_skill(a):
 
 def cmd_cleanup(a):
     s = Session.load(a.id)
-    res = sorted(s.state.resources, key=lambda r: CLEANUP_ORDER.index(r["kind"]) if r["kind"] in CLEANUP_ORDER else 99)
-    if not res:
+    res = Resources(s, AX(s.state.config.atespace, s.state.config.dry_run))
+    owned = res.owned_in_cleanup_order()
+    if not owned:
         print("nothing to clean up")
         return
-    for r in res:
+    for r in owned:
         print(f"  {r['kind']} {r['atespace']}/{r['name']}")
     if not a.yes and input("delete these? [y/N] ").strip().lower() != "y":
         return
-    ax = AX(s.state.config.atespace, s.state.config.dry_run)
-    for r in res:
-        out = ax.delete(r["kind"], r["name"], r["atespace"])
+    for _, out in res.cleanup():
         print(out.render())
-        if out.ok or out.status == "NOT_FOUND":
-            s.disown(r["kind"], r["name"], r["atespace"])
-    s.event("cleanup", remaining=s.state.resources)
 
 
 def _split(csv: str) -> list[str]:
