@@ -41,10 +41,8 @@ itself a task to delegate ("investigate X and report ...").
    ask_user if it needs something only the user can give, such as a secret or repo URL).
 6. Keep your own turns few: no polling loops, no busywork. Keep the task table in your notes.
 7. When the goal is met (or cannot be), suspend anything still running and call finish with a
-   report that combines the results and points to outputs/tasks/<task>.md. An independent
-   verifier checks a success or partial report against the task answers only: every claim
-   must be backed by a task answer, and anything unmet must be listed as a gap. If it rejects
-   the report, close the gaps it names or finish as partial/failed listing them.
+   report that combines the results and points to outputs/tasks/<task>.md. Back every claim
+   with a task answer, and list anything unmet as a gap.
 
 ## Skills
 Skills are your reusable playbooks for this session (and shared ones promoted from earlier

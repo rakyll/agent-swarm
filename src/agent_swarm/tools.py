@@ -187,8 +187,7 @@ DECLARATIONS = [
      "parameters": {"type": "object", "properties": {"question": _s("The question.")}, "required": ["question"]}},
     {"name": "finish",
      "description": ("End the session with a final report. Before calling it: suspend tasks that are still running, "
-                     "and capture any reusable learning from this session with create_skill. A success or "
-                     "partial report is checked by an independent verifier against the task answers."),
+                     "and capture any reusable learning from this session with create_skill."),
      "parameters": {"type": "object", "properties": {
          "status": _s("Outcome.", enum=["success", "partial", "failed"]),
          "summary": _s("Markdown report: what ran, results, where outputs are, follow-ups.")},

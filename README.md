@@ -2,16 +2,13 @@
 
 A job orchestrator for [AX](../ax). Give it a goal. It splits the goal into units of work and
 runs each one in its own AX Task. Then it collects the answers, follows up on gaps, and writes a
-report. An independent verifier checks that report before the session ends.
+report.
 
 ```
 goal ─► orchestrator ─delegate─► Task (agent or command) ─► answer ─┐
             ▲                                                       │
             └───────────── wait: collect and judge ◄────────────────┘
             │ finish
-            ▼
-        verifier ─fail─► gaps go back to the orchestrator
-            │ pass
             ▼
         summary.md
 ```
@@ -54,8 +51,6 @@ Common flags for `new`:
 | Flag | Default | |
 |---|---|---|
 | `--models` | Haiku 4.5, then Gemini | orchestrator model fallback chain |
-| `--verifier-models` | same as `--models` | verifier model chain |
-| `--no-verify` | off | skip the verifier |
 | `--thinking` | `low` | orchestrator thinking per turn (`low`, `medium`, `high`); low is fastest |
 | `--max-turns` | 60 | orchestrator turn budget |
 | `--max-live-tasks` | 10 | concurrent task cap |
@@ -96,12 +91,6 @@ Use `-v` for full output or `-q` for decisions only. Run `./swarm new -h` for ev
 - **Models:** `claude-*` models use the Anthropic API and everything else uses Gemini. Models
   without an API key are skipped. Failing models are retried, then the next model is tried, and
   the two providers can alternate within one session.
-- **Verifier:** when the orchestrator calls `finish` with `success` or `partial`, a fresh model
-  call checks the report against the task answers only.
-  - On a fail, the gaps go back to the orchestrator.
-  - After 2 rejections, the session finishes anyway, and a claimed `success` is recorded as
-    `partial`.
-  - The verdict is added to `summary.md`.
 - **Guardrails:**
   - A session only touches resources it created.
   - Nothing is ever deleted except by `swarm cleanup`.
@@ -121,7 +110,7 @@ Everything for a session is in `./sessions/<id>/`:
 | `manifests/` | every manifest applied |
 | `outputs/tasks/<task>.md` | each task's answer |
 | `skills/` | skills written in this session |
-| `summary.md` | the final report and verdict |
+| `summary.md` | the final report |
 
 ## Environment
 
@@ -129,7 +118,7 @@ Everything for a session is in `./sessions/<id>/`:
 |---|---|
 | `GEMINI_API_KEY` | needed for Gemini models (or `GOOGLE_API_KEY`) |
 | `ANTHROPIC_API_KEY` | needed for Claude models |
-| `SWARM_MODELS`, `SWARM_VERIFIER_MODELS` | same as `--models`, `--verifier-models` |
+| `SWARM_MODELS` | same as `--models` |
 | `SWARM_AGENT_IMAGE`, `SWARM_AGENT_CPU`, `SWARM_AGENT_MEMORY` | `python:3.12-slim`, `250m`, `256Mi` |
 | `SWARM_GEMINI_CREDENTIAL_URI`, `SWARM_AGENT_GATEWAY` | same as the flags |
 | `AX_BIN` | `ax` |
@@ -138,7 +127,6 @@ Everything for a session is in `./sessions/<id>/`:
 
 ```bash
 PYTHONPATH=src python3 scripts/test_llm.py        # Gemini/Claude translation
-PYTHONPATH=src python3 scripts/test_verifier.py   # verifier and finish gate
 PYTHONPATH=src python3 scripts/test_scheduler.py  # queue, capacity retries, dependencies
 
 # A full run against a fake ax CLI (FAKE_AX_CAPACITY=N simulates a cluster with room for N tasks):

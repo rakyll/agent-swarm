@@ -10,7 +10,7 @@ Layout:
   outputs/        full tool outputs that were truncated in the conversation, and
                   outputs/tasks/<task>.md: the answer of each delegated agent task
   skills/<name>/SKILL.md   skills generated during this session
-  summary.md      final report written by finish(), with the verifier's verdict
+  summary.md      final report written by finish()
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import os
 import re
 import secrets
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 SESSIONS_ROOT = Path(os.environ.get("SWARM_SESSIONS_DIR", "sessions"))
@@ -47,10 +47,6 @@ class Config:
     agent_image: str = ""
     agent_gateway: str = ""      # existing Gateway to bind; empty: the session creates one
     credential_uri: str = ""     # Gemini key for the session's Gateway
-    # Goal verifier: checks success/partial reports against the task answers before finishing.
-    verify: bool = True
-    verifier_models: list[str] = field(default_factory=list)  # empty: the orchestrator's chain
-    max_rejections: int = 2      # after this many failed verifications, finish anyway (flagged)
 
 
 @dataclass
@@ -66,8 +62,12 @@ class State:
     config: Config = field(default_factory=Config)
     # Delegated agent tasks: name -> {atespace, goal, status: running|done:<code>, output}
     delegated: dict = field(default_factory=dict)
-    rejections: int = 0              # finish calls the verifier turned back
-    verdict: dict | None = None      # last verifier verdict: {verdict, reason, gaps, model}
+
+
+def _known(cls, d: dict) -> dict:
+    """Drop keys a dataclass no longer has, so sessions saved by older versions still load."""
+    names = {f.name for f in fields(cls)}
+    return {k: v for k, v in d.items() if k in names}
 
 
 class Session:
@@ -97,8 +97,8 @@ class Session:
     def load(cls, sid: str) -> "Session":
         root = SESSIONS_ROOT / sid
         raw = json.loads((root / "session.json").read_text())
-        raw["config"] = Config(**raw.get("config", {}))
-        return cls(root, State(**raw))
+        raw["config"] = Config(**_known(Config, raw.get("config", {})))
+        return cls(root, State(**_known(State, raw)))
 
     @staticmethod
     def list_ids() -> list[str]:

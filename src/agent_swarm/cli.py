@@ -28,9 +28,6 @@ def main(argv: list[str] | None = None):
     n.add_argument("--id", help="session id (default: generated)")
     n.add_argument("-a", "--atespace", default="default")
     n.add_argument("--models", help=f"comma-separated fallback chain (default: {','.join(DEFAULT_MODELS)})")
-    n.add_argument("--verifier-models", help="fallback chain for the goal verifier (default: same as --models); "
-                   "a different provider gives a more independent check")
-    n.add_argument("--no-verify", action="store_true", help="finish without checking the report against task answers")
     n.add_argument("--thinking", choices=["low", "medium", "high"], default="low",
                    help="how much the orchestrator thinks per turn; low is fastest")
     n.add_argument("--max-turns", type=int, default=60)
@@ -90,8 +87,7 @@ def cmd_new(a):
     cfg = Config(atespace=a.atespace, models=models or DEFAULT_MODELS, thinking=a.thinking, max_turns=a.max_turns,
                  max_live_tasks=a.max_live_tasks, dry_run=a.dry_run, debug_tasks=not a.no_debug_tasks,
                  allow_foreign=a.allow_foreign, interactive=not a.non_interactive,
-                 agent_image=a.agent_image, agent_gateway=a.agent_gateway, credential_uri=a.credential_uri,
-                 verify=not a.no_verify, verifier_models=_split(a.verifier_models or os.environ.get("SWARM_VERIFIER_MODELS", "")))
+                 agent_image=a.agent_image, agent_gateway=a.agent_gateway, credential_uri=a.credential_uri)
     s = Session.create(goal, cfg, a.id, listeners=[a.ui.render])
     a.ui.write(a.ui.st.dim(f"  id     {s.state.id}"))
     if not a.no_run:
